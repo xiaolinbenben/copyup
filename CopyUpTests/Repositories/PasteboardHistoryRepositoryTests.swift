@@ -11,11 +11,14 @@
 //
 
 import AppKit
-import Combine
 import DependenciesTestSupport
 import SQLiteData
 import Testing
+#if APP_STORE
+@testable import CopyUpStore
+#else
 @testable import CopyUp
+#endif
 
 @MainActor
 @Suite(
@@ -30,42 +33,9 @@ struct PasteboardHistoryRepositoryTests {
         self.repository = PasteboardHistoryRepository()
     }
 
-    @Test(.timeLimit(.minutes(1)))
-    func observeHistories() async throws {
-        var histories = [[PasteboardHistory]]()
-        let cancellable = repository.observeHistories().sink { value in
-            histories.append(value)
-        }
-        defer { _ = cancellable }
-
-        try await waitUntil { histories.count >= 1 }
-
-        let content = try #require(PasteboardContent("First"))
-        let id = PasteboardHistory.ID(rawValue: content.hash)
-        repository.save(id: id, content: content, updateAt: 1)
-        try await waitUntil { histories.count >= 2 }
-
-        let content2 = try #require(PasteboardContent("Second"))
-        let id2 = PasteboardHistory.ID(rawValue: content2.hash)
-        repository.save(id: id2, content: content2, updateAt: 2)
-        try await waitUntil { histories.count >= 3 }
-
-        repository.deleteHistory(id: id)
-        try await waitUntil { histories.count >= 4 }
-
-        #expect(
-            histories == [
-                [],
-                [PasteboardHistory(id: id, title: "First", updateAt: 1)],
-                [PasteboardHistory(id: id2, title: "Second", updateAt: 2), PasteboardHistory(id: id, title: "First", updateAt: 1)],
-                [PasteboardHistory(id: id2, title: "Second", updateAt: 2)]
-            ]
-        )
-    }
-
     @Test
     func saveAndFetchHistory() throws {
-        #expect(!repository.hasHistories())
+        #expect(repository.menuHistoryIDs(byLastUsed: true).isEmpty)
 
         let content = try #require(PasteboardContent("Hello"))
         let id = PasteboardHistory.ID(rawValue: content.hash)
@@ -73,14 +43,19 @@ struct PasteboardHistoryRepositoryTests {
 
         repository.save(id: id, content: content, updateAt: 1)
 
-        #expect(repository.hasHistories())
+        #expect(!repository.menuHistoryIDs(byLastUsed: true).isEmpty)
         #expect(repository.fetchHistory(id: id) == history)
         #expect(repository.fetchContent(id: id) == content)
-        #expect(
-            repository.fetchHistoryDetails(ascending: false, includesThumbnailAsset: false, limit: 10) == [
-                PasteboardHistoryDetail(history: history, thumbnailAsset: nil)
-            ]
-        )
+    }
+
+    @Test
+    func longHistoryTruncatesOnlyTheTitleAtACharacterBoundary() throws {
+        let title = String(repeating: "a", count: 9_999) + "👩‍💻"
+        let content = try #require(PasteboardContent(title + "more"))
+        let id = PasteboardHistory.ID(rawValue: content.hash)
+        repository.save(id: id, content: content, updateAt: 1)
+        #expect(repository.fetchHistory(id: id)?.title == title)
+        #expect(repository.fetchContent(id: id) == content)
     }
 
     @Test
@@ -89,13 +64,13 @@ struct PasteboardHistoryRepositoryTests {
     }
 
     @Test
-    func fetchContentPreservesAssetOrder() throws {
+    func fetchContentPreservesAssetOrderAndItemBoundaries() throws {
         let content = try #require(
             PasteboardContent(
                 assets: [
                     PasteboardContent.Asset(type: .fileURL, data: Data("file1".utf8)),
-                    PasteboardContent.Asset(type: .string, data: Data("Hello".utf8)),
-                    PasteboardContent.Asset(type: .fileURL, data: Data("file2".utf8))
+                    PasteboardContent.Asset(type: .string, data: Data("Hello".utf8), itemIndex: 1),
+                    PasteboardContent.Asset(type: .fileURL, data: Data("file2".utf8), itemIndex: 1)
                 ]
             )
         )
@@ -107,66 +82,93 @@ struct PasteboardHistoryRepositoryTests {
     }
 
     @Test
-    func fetchHistoryDetailsOrdersAndLimitsHistories() throws {
-        let content = try #require(PasteboardContent("First"))
-        let content2 = try #require(PasteboardContent("Second"))
-        let content3 = try #require(PasteboardContent("Third"))
-        let id = PasteboardHistory.ID(rawValue: content.hash)
-        let id2 = PasteboardHistory.ID(rawValue: content2.hash)
-        let id3 = PasteboardHistory.ID(rawValue: content3.hash)
+    func menuHistoryIDsUseNewestCopiesAndBreakTiesByInsertionOrder() throws {
+        @Dependency(\.defaultDatabase) var database
+        let rows = (0..<12).map {
+            PasteboardHistory(id: .init(rawValue: "item-\($0)"), title: "Item \($0)", updateAt: $0 % 3)
+        }
+        try database.write { connection in
+            try PasteboardHistory.insert { rows }.execute(connection)
+        }
 
-        repository.save(id: id, content: content, updateAt: 1)
-        repository.save(id: id2, content: content2, updateAt: 2)
-        repository.save(id: id3, content: content3, updateAt: 3)
-
-        #expect(
-            repository
-                .fetchHistoryDetails(ascending: false, includesThumbnailAsset: false, limit: 2)
-                .map(\.history.id) == [id3, id2]
-        )
-        #expect(
-            repository
-                .fetchHistoryDetails(ascending: true, includesThumbnailAsset: false, limit: 2)
-                .map(\.history.id) == [id, id2]
-        )
+        #if APP_STORE
+        let order = [11, 8, 5, 2, 10, 7, 4, 1, 9, 6, 3, 0]
+        #else
+        let order = [11, 8, 5, 2, 10, 7, 4, 1, 9, 6]
+        #endif
+        let expected = order.map { rows[$0].id }
+        #expect(repository.menuHistoryIDs(byLastUsed: true) == expected)
+        #expect(repository.menuHistoryIDs(byLastUsed: false) == order.sorted(by: >).map { rows[$0].id })
     }
 
     @Test
-    func fetchHistoryDetailsIncludesThumbnailAssetsOnlyWhenRequested() throws {
-        let textContent = try #require(PasteboardContent("Hello"))
-        let colorContent = try #require(PasteboardContent("#ff0000"))
-        let imageContent = try #require(
-            PasteboardContent(image: NSImage.create(with: .blue, size: NSSize(width: 20, height: 20)))
-        )
-        let textID = PasteboardHistory.ID(rawValue: textContent.hash)
-        let colorID = PasteboardHistory.ID(rawValue: colorContent.hash)
-        let imageID = PasteboardHistory.ID(rawValue: imageContent.hash)
+    func reusingOrCopyingAgainDoesNotChangeCreationOrder() throws {
+        let firstContent = try #require(PasteboardContent("A"))
+        let secondContent = try #require(PasteboardContent("B"))
+        let first = PasteboardHistory.ID(rawValue: firstContent.hash)
+        let second = PasteboardHistory.ID(rawValue: secondContent.hash)
+        repository.save(id: first, content: firstContent, updateAt: 42)
+        repository.save(id: second, content: secondContent, updateAt: 42)
+        repository.markUsed(id: first, at: 42)
+        #expect(repository.menuHistoryIDs(byLastUsed: true) == [first, second])
+        #expect(repository.menuHistoryIDs(byLastUsed: false) == [second, first])
+        repository.save(id: second, content: secondContent, updateAt: 42)
+        #expect(repository.menuHistoryIDs(byLastUsed: true) == [second, first])
+        repository.save(id: first, content: firstContent, updateAt: 42)
+        #expect(repository.menuHistoryIDs(byLastUsed: true) == [first, second])
+        #expect(repository.menuHistoryIDs(byLastUsed: false) == [second, first])
+    }
 
-        repository.save(id: textID, content: textContent, updateAt: 1)
-        repository.save(id: colorID, content: colorContent, updateAt: 2)
-        repository.save(id: imageID, content: imageContent, updateAt: 3)
+    @Test
+    func bothSortOrdersUseTheSameRetainedHistory() throws {
+        let items = try (0...10).map { index in try #require(PasteboardContent("Item \(index)")) }
+        let ids = items.map { PasteboardHistory.ID(rawValue: $0.hash) }
+        for index in 0..<10 {
+            repository.save(id: ids[index], content: items[index], updateAt: 42)
+        }
+        repository.markUsed(id: ids[0], at: 42)
+        repository.save(id: ids[10], content: items[10], updateAt: 42)
+        let created = repository.menuHistoryIDs(byLastUsed: false)
+        let recent = repository.menuHistoryIDs(byLastUsed: true)
+        #expect(Set(created) == Set(recent))
+        #expect(created.last == ids[0])
+        #expect(recent.prefix(2) == [ids[10], ids[0]])
+        #if APP_STORE
+        #expect(created == Array(ids.reversed()))
+        #else
+        #expect(created.count == 10)
+        #expect(!created.contains(ids[1]))
+        #endif
+    }
 
-        let details = repository.fetchHistoryDetails(
-            ascending: false,
-            includesThumbnailAsset: true,
-            limit: 10
-        )
-        #expect(details.map(\.history.id) == [imageID, colorID, textID])
-        #expect(details[0].thumbnailAsset?.pasteboardHistoryID == imageID)
-        #expect(details[0].thumbnailAsset?.kind == .image)
-        #expect(details[0].thumbnailAsset?.data.isEmpty == false)
-        #expect(details[1].thumbnailAsset?.pasteboardHistoryID == colorID)
-        #expect(details[1].thumbnailAsset?.kind == .colorCode)
-        #expect(details[1].thumbnailAsset?.data.isEmpty == false)
-        #expect(details[2].thumbnailAsset == nil)
+    @Test
+    func menuHistoriesFetchOnlyRequestedRowsAndOrderedPreviewAssets() throws {
+        let preview: [PasteboardContent.Asset] = [
+            .init(type: .fileURL, data: Data("file:///first.txt".utf8)),
+            .init(type: .string, data: Data("Hello".utf8), itemIndex: 1),
+            .init(type: .fileURL, data: Data("file:///second.txt".utf8), itemIndex: 1)
+        ]
+        var assets = preview
+        assets.insert(.init(type: .rtf, data: Data("rich text".utf8)), at: 1)
+        let mixed = try #require(PasteboardContent(assets: assets))
+        let image = try #require(PasteboardContent(image: NSImage.create(with: .blue, size: NSSize(width: 4, height: 4))))
+        let document = try #require(PasteboardContent(assets: [.init(type: .pdf, data: Data("PDF".utf8))]))
+        let other = try #require(PasteboardContent("Not requested"))
+        for content in [mixed, image, document, other] {
+            repository.save(id: .init(rawValue: content.hash), content: content, updateAt: 1)
+        }
 
-        let detailsWithoutThumbnailAssets = repository.fetchHistoryDetails(
-            ascending: false,
-            includesThumbnailAsset: false,
-            limit: 10
-        )
-        #expect(detailsWithoutThumbnailAssets.map(\.history.id) == [imageID, colorID, textID])
-        #expect(detailsWithoutThumbnailAssets.allSatisfy { $0.thumbnailAsset == nil })
+        let textID = PasteboardHistory.ID(rawValue: mixed.hash)
+        let imageID = PasteboardHistory.ID(rawValue: image.hash)
+        let documentID = PasteboardHistory.ID(rawValue: document.hash)
+        let rows = repository.menuHistories(ids: [imageID, documentID, textID, textID, .init(rawValue: "missing")])
+        #expect(Set(rows.keys) == Set([textID, imageID, documentID]))
+        #expect(rows[textID]?.title == "Hello")
+        #expect(rows[textID]?.assets == preview)
+        #expect(rows[imageID]?.assets == image.assets)
+        #expect(rows[documentID]?.assets.isEmpty == true)
+        #expect(repository.menuHistories(ids: []).isEmpty)
+        #expect(repository.fetchContent(id: textID) == mixed)
     }
 
     @Test
@@ -184,9 +186,7 @@ struct PasteboardHistoryRepositoryTests {
                 updateAt: 2
             )
         )
-        #expect(
-            repository.fetchHistoryDetails(ascending: false, includesThumbnailAsset: false, limit: 10).map(\.history.id) == [id]
-        )
+        #expect(repository.menuHistoryIDs(byLastUsed: true) == [id])
     }
 
     @Test
@@ -210,36 +210,49 @@ struct PasteboardHistoryRepositoryTests {
 
         repository.save(id: id, content: content, updateAt: 1)
         repository.save(id: id2, content: content2, updateAt: 2)
-        #expect(repository.hasHistories())
+        #expect(!repository.menuHistoryIDs(byLastUsed: true).isEmpty)
 
         repository.deleteAll()
 
-        #expect(!repository.hasHistories())
+        #expect(repository.menuHistoryIDs(byLastUsed: true).isEmpty)
     }
 
     @Test
-    func deleteOverflowingHistories() throws {
-        let content = try #require(PasteboardContent("First"))
-        let content2 = try #require(PasteboardContent("Second"))
-        let content3 = try #require(PasteboardContent("Third"))
-        let id = PasteboardHistory.ID(rawValue: content.hash)
-        let id2 = PasteboardHistory.ID(rawValue: content2.hash)
-        let id3 = PasteboardHistory.ID(rawValue: content3.hash)
+    func appliesEditionLimitWhenSavingHistory() throws {
+        @Dependency(\.defaultDatabase) var database
+        for index in 0..<12 {
+            let content = try #require(PasteboardContent("Item \(index)"))
+            repository.save(id: .init(rawValue: content.hash), content: content, updateAt: index / 2)
+        }
 
-        repository.save(id: id, content: content, updateAt: 1)
-        repository.save(id: id2, content: content2, updateAt: 2)
-        repository.save(id: id3, content: content3, updateAt: 3)
+        let histories = try database.read { database in
+            try PasteboardHistory.all.order { $0.updateAt.desc() }.fetchAll(database)
+        }
+        #if APP_STORE
+        #expect(histories.count == 12)
+        #else
+        #expect(histories.count == 10)
+        #expect(Set(histories.map(\.title)) == Set((2..<12).map { "Item \($0)" }))
+        #endif
+    }
 
-        repository.deleteOverflowingHistories(maxHistorySize: 2)
-        #expect(
-            repository
-                .fetchHistoryDetails(ascending: false, includesThumbnailAsset: false, limit: 10)
-                .map(\.history.id) == [id3, id2]
-        )
-        #expect(repository.fetchHistory(id: id) == nil)
+    @Test
+    func appliesEditionLimitToPreexistingHistoryOnStartup() throws {
+        @Dependency(\.defaultDatabase) var database
+        let existing = (0..<12).map { PasteboardHistory(id: .init(rawValue: "\($0)"), title: "Item \($0)", updateAt: $0) }
+        try database.write { connection in
+            try PasteboardHistory.insert { existing.reversed() }.execute(connection)
+        }
+        repository.enforceHistoryLimit()
 
-        repository.deleteOverflowingHistories(maxHistorySize: 0)
-        #expect(!repository.hasHistories())
+        let histories = try database.read { database in
+            try PasteboardHistory.all.order { $0.updateAt.desc() }.fetchAll(database)
+        }
+        #if APP_STORE
+        #expect(histories == Array(existing.reversed()))
+        #else
+        #expect(histories == Array(existing.suffix(10).reversed()))
+        #endif
     }
 }
 
@@ -261,21 +274,7 @@ private extension PasteboardHistory {
             id: id,
             title: title,
             pasteboardTypes: [.string],
-            updateAt: updateAt,
-            deviceID: CPYUtilities.deviceID
+            updateAt: updateAt
         )
-    }
-}
-
-private func waitUntil(condition: @escaping @MainActor () async -> Bool) async throws {
-    try await confirmation { confirmation in
-        while true {
-            if await condition() {
-                confirmation()
-                return
-            } else {
-                try await Task.sleep(for: .seconds(0.01))
-            }
-        }
     }
 }

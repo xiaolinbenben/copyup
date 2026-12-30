@@ -11,44 +11,79 @@
 //
 
 import AppKit
-import Dependencies
 import RealmSwift
 import SQLiteData
 
 struct DatabaseMigration {
-    @Dependency(\.defaultDatabase)
-    private var database
-    @Dependency(\.realmConfiguration)
-    private var realmConfiguration
+    let realmConfiguration: Realm.Configuration
 
-    func migrateFromRealmToSQLiteData() {
-        guard let realm = realm() else { return }
+    // GRDB tracks schema migrations in grdb_migrations. Reserve SQLite's user_version
+    // for the pending import so the marker survives a crash before or after schema creation.
+    private static let pendingImport = 0x43505550 // CPUP
 
-        let histories = migratePasteboardHistories(from: realm)
-        let snippets = migrateSnippets(from: realm)
+    enum ImportError: LocalizedError {
+        case destinationNotEmpty
 
-        withErrorReporting {
-            try database.write { database in
-                try PasteboardHistory.upsert { histories.0 }.execute(database)
-                try PasteboardHistoryAsset.upsert { histories.1 }.execute(database)
-                try PasteboardHistoryThumbnailAsset.upsert { histories.2 }.execute(database)
-
-                try SnippetFolder.upsert { snippets.0 }.execute(database)
-                try Snippet.upsert { snippets.1 }.execute(database)
-            }
+        var errorDescription: String? {
+            String(localized: "The new database already contains data. CopyUp stopped the import to avoid overwriting it.")
         }
     }
 
-    // swiftlint:disable:next large_tuple
-    private func migratePasteboardHistories(from realm: Realm) -> ([PasteboardHistory], [PasteboardHistoryAsset], [PasteboardHistoryThumbnailAsset]) {
+    private func legacyRealmExists() throws -> Bool {
+        guard let url = realmConfiguration.fileURL else { return true }
+        do {
+            _ = try url.resourceValues(forKeys: [.isRegularFileKey])
+            return true
+        } catch CocoaError.fileReadNoSuchFile {
+            return false
+        }
+    }
+
+    func clearLegacyHistory() throws {
+        guard try legacyRealmExists() else { return }
+        let realm = try Realm(configuration: realmConfiguration)
+        try realm.write {
+            realm.delete(realm.objects(CPYClip.self))
+        }
+    }
+
+    func prepareImport(in database: any DatabaseWriter) throws {
+        try database.write { connection in
+            guard try !connection.tableExists("pasteboardHistories"), try !connection.tableExists("snippetFolders"),
+                  try legacyRealmExists() else { return }
+            try connection.execute(sql: "PRAGMA user_version = \(Self.pendingImport)")
+        }
+    }
+
+    func importIfPending(in database: any DatabaseWriter) throws {
+        try database.write { connection in
+            guard try Int.fetchOne(connection, sql: "PRAGMA user_version") == Self.pendingImport else { return }
+            // Never replace data written after an interrupted upgrade.
+            guard try PasteboardHistory.all.fetchOne(connection) == nil,
+                  try SnippetFolder.all.fetchOne(connection) == nil else { throw ImportError.destinationNotEmpty }
+            if let url = realmConfiguration.fileURL {
+                _ = try url.resourceValues(forKeys: [.isRegularFileKey])
+            }
+            let realm = try Realm(configuration: realmConfiguration)
+            let histories = migratePasteboardHistories(from: realm)
+            let snippets = migrateSnippets(from: realm)
+            try PasteboardHistory.insert { histories.0 }.execute(connection)
+            try PasteboardHistoryAsset.insert { histories.1 }.execute(connection)
+            try SnippetFolder.insert { snippets.0 }.execute(connection)
+            try Snippet.insert { snippets.1 }.execute(connection)
+            try connection.execute(sql: "PRAGMA user_version = 0")
+        }
+    }
+
+    private func migratePasteboardHistories(from realm: Realm) -> ([PasteboardHistory], [PasteboardHistoryAsset]) {
         var historiesByID = [PasteboardHistory.ID: PasteboardHistory]()
         var assetsByHistoryID = [PasteboardHistory.ID: [PasteboardHistoryAsset]]()
-        var thumbnailsByHistoryID = [PasteboardHistory.ID: PasteboardHistoryThumbnailAsset]()
 
         realm.objects(CPYClip.self)
             .forEach { clip in
-                guard let data = NSKeyedUnarchiver.unarchiveObject(withFile: clip.dataPath) as? CPYClipData else { return }
-                guard let content = data.toPasteboardContent() else { return }
+                guard let archive = try? Data(contentsOf: URL(fileURLWithPath: clip.dataPath)),
+                      let data = try? NSKeyedUnarchiver.unarchivedObject(ofClass: CPYClipData.self, from: archive),
+                      let content = data.toPasteboardContent() else { return }
 
                 // If multiple histories contain the same data, keep only the latest history.
                 let id = PasteboardHistory.ID(rawValue: content.hash)
@@ -57,8 +92,7 @@ struct DatabaseMigration {
                         id: id,
                         title: clip.title,
                         pasteboardTypes: content.types,
-                        updateAt: clip.updateTime,
-                        deviceID: CPYUtilities.deviceID
+                        updateAt: clip.updateTime
                     )
                 }
                 if assetsByHistoryID[id] == nil {
@@ -68,18 +102,16 @@ struct DatabaseMigration {
                             pasteboardHistoryID: id,
                             index: index,
                             pasteboardType: asset.type,
-                            data: asset.data
+                            data: asset.data,
+                            itemIndex: asset.itemIndex
                         )
                     }
                 }
-                if thumbnailsByHistoryID[id] == nil, let thumbnail = thumbnailAsset(from: content, id: id) {
-                    thumbnailsByHistoryID[id] = thumbnail
-                }
             }
         return (
-            Array(historiesByID.values),
-            assetsByHistoryID.values.flatMap { $0 },
-            Array(thumbnailsByHistoryID.values)
+            // Realm recorded only the last update. Insert oldest first for deterministic creation order.
+            historiesByID.values.sorted { ($0.updateAt, $0.id.rawValue) < ($1.updateAt, $1.id.rawValue) },
+            assetsByHistoryID.values.flatMap { $0 }
         )
     }
 
@@ -112,44 +144,5 @@ struct DatabaseMigration {
         }
 
         return (folders, snippets)
-    }
-}
-
-private extension DatabaseMigration {
-    func thumbnailAsset(from content: PasteboardContent, id: PasteboardHistory.ID) -> PasteboardHistoryThumbnailAsset? {
-        var asset: PasteboardHistoryThumbnailAsset?
-        if let thumbnailImage = content.thumbnailImage, let thumbnailData = thumbnailImage.tiffRepresentation {
-            asset = PasteboardHistoryThumbnailAsset(
-                pasteboardHistoryID: id,
-                kind: .image,
-                data: thumbnailData
-            )
-        }
-        if let colorCodeImage = content.colorCodeImage, let colorCodeData = colorCodeImage.tiffRepresentation {
-            asset = PasteboardHistoryThumbnailAsset(
-                pasteboardHistoryID: id,
-                kind: .colorCode,
-                data: colorCodeData
-            )
-        }
-        return asset
-    }
-}
-
-private extension DatabaseMigration {
-    func realm() -> Realm? {
-        do {
-            return try Realm(configuration: realmConfiguration)
-        } catch {
-            guard let url = realmConfiguration.fileURL else { return nil }
-
-            // If Realm cannot be opened, remove the .lock file and management folder to make it open whenever possible.
-            let lockURL = url.appendingPathExtension("lock")
-            let managementURL = url.appendingPathExtension("management")
-            try? FileManager.default.removeItem(at: lockURL)
-            try? FileManager.default.removeItem(at: managementURL)
-
-            return try? Realm(configuration: realmConfiguration)
-        }
     }
 }

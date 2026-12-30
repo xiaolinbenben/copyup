@@ -13,110 +13,111 @@
 import Cocoa
 import Dependencies
 import Foundation
-import PINCache
 import RxSwift
-import RxCocoa
 
 final class ClipService {
 
     // MARK: - Properties
-    fileprivate var cachedChangeCount = BehaviorRelay<Int>(value: 0)
-    fileprivate var storeTypes = [String: NSNumber]()
-    fileprivate let scheduler = SerialDispatchQueueScheduler(qos: .userInteractive)
-    fileprivate let lock = NSRecursiveLock(name: "tech.beisi.copyup.ClipUpdatable")
-    fileprivate var disposeBag = DisposeBag()
+    private let pasteboard: NSPasteboard
+    private var cachedChangeCount = 0
+    private let lock = NSRecursiveLock(name: "tech.beisi.copyup.ClipUpdatable")
+    private var disposeBag = DisposeBag()
 
     @Dependency(\.pasteboardHistoryRepository)
     private var pasteboardHistoryRepository
 
+    init(pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
+    }
+
     // MARK: - Clips
-    func startMonitoring() {
+    func startMonitoring(
+        on ticks: Observable<Int> = .interval(.milliseconds(500), scheduler: SerialDispatchQueueScheduler(qos: .userInteractive))
+    ) {
         disposeBag = DisposeBag()
-        // Pasteboard observe timer
-        Observable<Int>.interval(.milliseconds(500), scheduler: scheduler)
-            .map { _ in NSPasteboard.general.changeCount }
-            .withLatestFrom(cachedChangeCount.asObservable()) { ($0, $1) }
-            .filter { $0 != $1 }
-            .subscribe(onNext: { [weak self] changeCount, _ in
-                self?.cachedChangeCount.accept(changeCount)
-                self?.create()
-            })
-            .disposed(by: disposeBag)
-        // Store types
-        storeTypes = AppEnvironment.current.defaults.object(forKey: Constants.UserDefaults.storeTypes) as? [String: NSNumber] ?? [:]
-        AppEnvironment.current.defaults.rx
-            .observe([String: NSNumber].self, Constants.UserDefaults.storeTypes)
-            .compactMap { $0 }
-            .asDriver(onErrorDriveWith: .empty())
-            .drive(onNext: { [weak self] in
-                self?.storeTypes = $0
-            })
+        // Only capture copies made after monitoring starts.
+        lock.withLock { cachedChangeCount = pasteboard.changeCount }
+        ticks
+            .subscribe(onNext: { [weak self] _ in self?.pollPasteboard() })
             .disposed(by: disposeBag)
     }
 
     func clearAll() {
-        pasteboardHistoryRepository.deleteAll()
-        // Clear legacy Realm-backed history caches used through v1.2.1.
-        PINCache.shared.removeAllObjects()
-        try? FileManager.default.removeItem(atPath: CPYUtilities.applicationSupportFolder())
+        lock.withLock {
+            // Skip any copy still waiting for the next poll without clearing the system pasteboard.
+            cachedChangeCount = pasteboard.changeCount
+            pasteboardHistoryRepository.deleteAll()
+        }
     }
 
     func delete(id: PasteboardHistory.ID) {
         pasteboardHistoryRepository.deleteHistory(id: id)
     }
 
-    func incrementChangeCount() {
-        cachedChangeCount.accept(cachedChangeCount.value + 1)
+    func markUsed(id: PasteboardHistory.ID) {
+        pasteboardHistoryRepository.markUsed(id: id, at: Int(Date().timeIntervalSince1970))
+    }
+
+    var pasteboardChangeCount: Int { pasteboard.changeCount }
+
+    func writeWithoutRecording(_ write: (NSPasteboard) -> Bool) -> Int? {
+        lock.withLock {
+            let written = write(pasteboard)
+            cachedChangeCount = pasteboard.changeCount
+            return written ? cachedChangeCount : nil
+        }
     }
 
 }
 
 // MARK: - Create Clip
 extension ClipService {
-    fileprivate func create() {
+    func pollPasteboard(in environment: Environment = AppEnvironment.current) {
         lock.lock(); defer { lock.unlock() }
 
-        let pasteboard = NSPasteboard.general
-        // Prefer the root pasteboard types because they are comprehensive and can include root-only
-        // fallback types such as .deprecatedFilenames and .tiff. Fall back to item types when needed,
-        // then let PasteboardAvailableType filter the storeable types.
+        let changeCount = pasteboard.changeCount
+        guard changeCount != cachedChangeCount else { return }
+        cachedChangeCount = changeCount
+        guard !environment.excludeAppService.isExcluded(changeCount: changeCount) else { return }
+
+        // Keep root-only representations and check privacy markers on every item.
+        let pasteboardTypes = (pasteboard.types ?? []) + (pasteboard.pasteboardItems?.flatMap(\.types) ?? [])
+        guard !environment.excludeAppService.copiedProcessIsExcludedApplications(types: pasteboardTypes) else { return }
+        let defaults = environment.defaults
+        let storeTypes = defaults.object(forKey: Constants.UserDefaults.storeTypes) as? [String: NSNumber] ?? [:]
         let types = PasteboardAvailableType.availableTypes(
-            from: pasteboard.types ?? pasteboard.pasteboardItems?.flatMap(\.types) ?? [],
+            from: pasteboardTypes,
             storeAvailableTypes: storeTypes.filter { $0.value.boolValue }.compactMap { PasteboardAvailableType(rawValue: $0.key) },
-            ignoresConcealedType: AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.ignoreConcealedPasteboardType)
+            ignoresConcealedType: defaults.bool(forKey: Constants.UserDefaults.ignoreConcealedPasteboardType)
         )
-        guard !types.isEmpty else { return }
-
-        // Excluded application
-        guard !AppEnvironment.current.excludeAppService.frontProcessIsExcludedApplication() else { return }
-        // Special applications
-        guard !AppEnvironment.current.excludeAppService.copiedProcessIsExcludedApplications(pasteboard: pasteboard) else { return }
-
-        guard let content = PasteboardContent(pasteboard: pasteboard, types: types) else { return }
-        save(content)
+        guard !types.isEmpty,
+              let content = PasteboardContent(pasteboard: pasteboard, types: types),
+              pasteboard.changeCount == changeCount else { return }
+        save(content, defaults: defaults)
     }
 
-    func create(with image: NSImage) {
+    func create(with image: NSImage, in environment: Environment = AppEnvironment.current) {
         lock.lock(); defer { lock.unlock() }
 
-        guard let content = PasteboardContent(image: image) else { return }
-        save(content)
+        guard !environment.excludeAppService.frontProcessIsExcludedApplication(),
+              let content = PasteboardContent(image: image) else { return }
+        save(content, defaults: environment.defaults)
     }
 
-    private func save(_ content: PasteboardContent) {
+    private func save(_ content: PasteboardContent, defaults: UserDefaults) {
         // Copy already copied history
-        let isCopySameHistory = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.copySameHistory)
+        let isCopySameHistory = defaults.bool(forKey: Constants.UserDefaults.copySameHistory)
         let historyID = PasteboardHistory.ID(rawValue: content.hash)
-        if pasteboardHistoryRepository.fetchHistory(id: historyID) != nil, !isCopySameHistory { return }
+        if !isCopySameHistory, pasteboardHistoryRepository.fetchHistory(id: historyID) != nil { return }
 
         // Don't save empty string history
         if content.isOnlyStringType && content.stringValue.isEmpty { return }
 
         // Overwrite same history
-        let isOverwriteHistory = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.overwriteSameHistory)
-        let savedHash = (isOverwriteHistory) ? content.hash : UUID().uuidString
+        let isOverwriteHistory = defaults.bool(forKey: Constants.UserDefaults.overwriteSameHistory)
+        let savedID = isCopySameHistory && !isOverwriteHistory ? PasteboardHistory.ID(rawValue: UUID().uuidString) : historyID
 
         let unixTime = Int(Date().timeIntervalSince1970)
-        pasteboardHistoryRepository.save(id: .init(rawValue: savedHash), content: content, updateAt: unixTime)
+        pasteboardHistoryRepository.save(id: savedID, content: content, updateAt: unixTime)
     }
 }

@@ -52,25 +52,10 @@ struct AppEnvironment {
                                       defaults: defaults))
     }
 
-    static func replaceCurrent(clipService: ClipService = current.clipService,
-                               hotKeyService: HotKeyService = current.hotKeyService,
-                               pasteService: PasteService = current.pasteService,
-                               excludeAppService: ExcludeAppService = current.excludeAppService,
-                               accessibilityService: AccessibilityService = current.accessibilityService,
-                               menuManager: MenuManager = current.menuManager,
-                               defaults: UserDefaults = current.defaults) {
-        replaceCurrent(environment: Environment(clipService: clipService,
-                                                hotKeyService: hotKeyService,
-                                                pasteService: pasteService,
-                                                excludeAppService: excludeAppService,
-                                                accessibilityService: accessibilityService,
-                                                menuManager: menuManager,
-                                                defaults: defaults))
-    }
-
     static func fromStorage(defaults: UserDefaults = .standard) -> Environment {
         var excludeApplications = [CPYAppInfo]()
-        if let data = defaults.object(forKey: Constants.UserDefaults.excludeApplications) as? Data, let applications = NSKeyedUnarchiver.unarchiveObject(with: data) as? [CPYAppInfo] {
+        if let data = defaults.data(forKey: Constants.UserDefaults.excludeApplications),
+           let applications = try? NSKeyedUnarchiver.unarchivedArrayOfObjects(ofClass: CPYAppInfo.self, from: data) {
             excludeApplications = applications
         }
         let excludeAppService = ExcludeAppService(applications: excludeApplications)

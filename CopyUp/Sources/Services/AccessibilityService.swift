@@ -20,8 +20,6 @@ extension AccessibilityService {
     // Accessibility permission is required for simulating paste (Cmd+V) via CGEvent from macOS 10.14 Mojave.
     @discardableResult
     func isAccessibilityEnabled(isPrompt: Bool) -> Bool {
-        guard #available(macOS 10.14, *) else { return true }
-
         let checkOptionPromptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let opts = [checkOptionPromptKey: false] as CFDictionary
         if AXIsProcessTrustedWithOptions(opts) {

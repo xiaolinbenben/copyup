@@ -10,6 +10,7 @@
 //  Copyright © 2015-2026 Clipy Project.
 //
 
+import Foundation
 import SQLiteData
 import Testing
 @testable import CopyUp
@@ -40,6 +41,102 @@ struct SQLiteDataMigratorTests {
 
         try expectV1Indexes(database)
         try expectV1Tables(database)
+    }
+
+    @Test
+    func addingImageDataPreservesTextFavorites() throws {
+        let database = try DatabaseQueue()
+        var original = DatabaseMigrator()
+        original.registerMigrationV1()
+        original.registerMigrationV2()
+        try original.migrate(database)
+        try database.write { connection in
+            try connection.execute(sql: """
+                INSERT INTO snippetFolders (id) VALUES ('00000000-0000-0000-0000-000000000001');
+                INSERT INTO snippets (id, folderID, content)
+                VALUES ('00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-000000000001', 'saved text');
+                """)
+        }
+        var migrator = DatabaseMigrator()
+        migrator.registerMigration()
+        try migrator.migrate(database)
+        try database.read { connection in
+            let favorite = try #require(try Snippet.all.fetchOne(connection))
+            #expect(favorite.content == "saved text")
+            #expect(favorite.imageData == nil)
+        }
+    }
+
+    @Test
+    func itemIndicesAreBackfilledOnceByHistoryAndTypeInAssetOrder() throws {
+        let database = try DatabaseQueue()
+        var original = DatabaseMigrator()
+        original.registerMigrationV1()
+        original.registerMigrationV2()
+        try original.migrate(database)
+        try database.write { connection in
+            try connection.execute(sql: """
+                INSERT INTO pasteboardHistories (id) VALUES ('a'), ('b');
+                INSERT INTO pasteboardHistoryAssets (id, pasteboardHistoryID, "index", pasteboardType, data)
+                VALUES ('third', 'a', 3, 'public.file-url', X'01'),
+                       ('first', 'a', 0, 'public.file-url', X'02'),
+                       ('second', 'a', 0, 'public.file-url', X'03'),
+                       ('caption', 'a', 1, 'public.utf8-plain-text', X'04'),
+                       ('other', 'b', 0, 'public.file-url', X'05');
+                CREATE TRIGGER preventFirstItemRewrite BEFORE UPDATE ON pasteboardHistoryAssets
+                WHEN OLD.id IN ('first', 'caption', 'other')
+                BEGIN SELECT RAISE(ABORT, 'unnecessary asset rewrite'); END;
+                """)
+        }
+
+        var migrator = DatabaseMigrator()
+        migrator.registerMigration()
+        try migrator.migrate(database)
+        try database.write { connection in
+            try connection.execute(sql: """
+                INSERT INTO pasteboardHistoryAssets (id, pasteboardHistoryID, "index", pasteboardType, data, itemIndex)
+                VALUES ('new', 'a', 4, 'public.png', X'06', 2)
+                """)
+        }
+        try migrator.migrate(database)
+        try database.read { connection in
+            let indices = try PasteboardHistoryAsset.select { $0.itemIndex }.order { $0.rowid }.fetchAll(connection)
+            #expect(indices == [2, 0, 1, 0, 0, 2])
+        }
+    }
+
+    @Test
+    func removingDerivedDataPreservesHistoryAndFavorites() throws {
+        let database = try DatabaseQueue()
+        var migrator = DatabaseMigrator()
+        migrator.registerMigration()
+        try migrator.migrate(database, upTo: "Store pasteboard item boundaries")
+        try database.write { database in
+            try database.execute(sql: """
+                INSERT INTO pasteboardHistories (id, title, deviceID) VALUES ('a', 'saved text', 'old-device');
+                INSERT INTO pasteboardHistoryAssets (pasteboardHistoryID, pasteboardType, data)
+                VALUES ('a', 'public.png', X'0102');
+                INSERT INTO pasteboardHistoryThumbnailAssets (pasteboardHistoryID, kind, data)
+                VALUES ('a', 'image', X'03');
+                INSERT INTO snippetFolders (id) VALUES ('00000000-0000-0000-0000-000000000001');
+                INSERT INTO snippets (folderID, content, imageData)
+                VALUES ('00000000-0000-0000-0000-000000000001', 'favorite', X'0405');
+                """)
+        }
+
+        try migrator.migrate(database)
+        try database.read { database in
+            #expect(try tableNames(database) == [
+                "grdb_migrations", "pasteboardHistories", "pasteboardHistoryAssets", "snippetFolders", "snippets"
+            ])
+            #expect(try triggers(database).isEmpty)
+            #expect(try !columnNames(of: "pasteboardHistories", database: database).contains("deviceID"))
+            #expect(try PasteboardHistory.all.fetchOne(database)?.title == "saved text")
+            #expect(try PasteboardHistoryAsset.all.fetchOne(database)?.data == Data([1, 2]))
+            let favorite = try #require(try Snippet.all.fetchOne(database))
+            #expect(favorite.content == "favorite")
+            #expect(favorite.imageData == Data([4, 5]))
+        }
     }
 
     @Test

@@ -11,10 +11,11 @@
 //
 
 import Cocoa
+import Combine
 import Dependencies
 import KeyHolder
 import Magnet
-import AEXML
+import UniformTypeIdentifiers
 
 final class CPYSnippetsEditorWindowController: NSWindowController {
 
@@ -47,6 +48,10 @@ final class CPYSnippetsEditorWindowController: NSWindowController {
     @Dependency(\.snippetRepository)
     private var snippetRepository
     private var folders = [EditorSnippetFolder]()
+    private var folderObservation: AnyCancellable?
+    private var isSynchronizing = false
+    private var refreshAfterEditing = false
+    private let imagePreview = NSImageView()
     private var selectedFolder: EditorSnippetFolder? {
         guard let item = outlineView.item(atRow: outlineView.selectedRow) else { return nil }
         return item as? EditorSnippetFolder ?? outlineView.parent(forItem: item) as? EditorSnippetFolder
@@ -59,34 +64,108 @@ final class CPYSnippetsEditorWindowController: NSWindowController {
         self.window?.appearance = NSAppearance(named: .aqua)
         self.window?.backgroundColor = NSColor(white: 0.99, alpha: 1)
         self.window?.titlebarAppearsTransparent = true
-        folders = snippetRepository.fetchFolderDetails().map(EditorSnippetFolder.init)
-        outlineView.reloadData()
-        // Select first folder
-        if let folder = folders.first {
-            outlineView.selectRowIndexes(IndexSet(integer: outlineView.row(forItem: folder)), byExtendingSelection: false)
-            changeItemFocus()
+        if let scrollView = textView.enclosingScrollView, let container = scrollView.superview {
+            imagePreview.translatesAutoresizingMaskIntoConstraints = false
+            imagePreview.imageScaling = .scaleProportionallyDown
+            container.addSubview(imagePreview)
+            NSLayoutConstraint.activate([
+                imagePreview.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor),
+                imagePreview.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor),
+                imagePreview.topAnchor.constraint(equalTo: scrollView.topAnchor),
+                imagePreview.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor)
+            ])
         }
     }
 
     override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
         window?.orderFrontRegardless()
+        observeFolders()
+    }
+
+    func observeFolders() {
+        guard folderObservation == nil else { return }
+        synchronizeFolders()
+        folderObservation = snippetRepository.observeFolderDetails()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] details in
+                guard let self, !self.matchesStructure(details) else { return }
+                self.synchronizeFolders()
+            }
+    }
+
+    private func matchesStructure(_ details: [SnippetFolderDetail]) -> Bool {
+        folders.elementsEqual(details) { folder, detail in
+            folder.id == detail.folder.id && folder.snippets.elementsEqual(detail.snippets) { $0.id == $1.id }
+        }
+    }
+
+    private func synchronizeFolders() {
+        guard outlineView.editedRow < 0 else {
+            refreshAfterEditing = true
+            return
+        }
+        // Folder and snippet notifications can arrive separately. Read one consistent snapshot.
+        let details: [SnippetFolderDetail]
+        do {
+            details = try snippetRepository.fetchFolderDetails()
+        } catch {
+            NSAlert(error: error).runModal()
+            return
+        }
+        guard folderObservation == nil || !matchesStructure(details) else { return }
+        let selected = outlineView.item(atRow: outlineView.selectedRow) as? NSObject
+        let previous = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
+        var addedTo = [EditorSnippetFolder]()
+        folders = details.map { detail in
+            let folder = previous[detail.folder.id] ?? EditorSnippetFolder(folder: detail.folder)
+            let existing = Dictionary(uniqueKeysWithValues: folder.snippets.map { ($0.id, $0) })
+            folder.snippets = detail.snippets.map { existing[$0.id] ?? EditorSnippet(snippet: $0) }
+            if folderObservation != nil && folder.snippets.count > existing.count { addedTo.append(folder) }
+            return folder
+        }
+
+        isSynchronizing = true
+        outlineView.reloadData()
+        addedTo.forEach { outlineView.expandItem($0) }
+        let row = selected.map { outlineView.row(forItem: $0) } ?? -1
+        if row >= 0 {
+            outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        } else if !folders.isEmpty {
+            outlineView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        } else {
+            outlineView.deselectAll(nil)
+        }
+        isSynchronizing = false
+        // Replacing the text view's string would discard the caret, marked text and undo history.
+        if row < 0 { changeItemFocus() }
+    }
+}
+
+extension CPYSnippetsEditorWindowController: NSWindowDelegate {
+    func windowWillClose(_ notification: Notification) {
+        folderObservation = nil
+        refreshAfterEditing = false
     }
 }
 
 // MARK: - IBActions
 extension CPYSnippetsEditorWindowController {
     @IBAction private func addSnippetButtonTapped(_ sender: AnyObject) {
-        guard let folder = selectedFolder, let snippet = snippetRepository.insertSnippet(to: folder.id) else {
-            NSSound.beep()
-            return
+        do {
+            guard let folder = selectedFolder, let snippet = try snippetRepository.insertSnippet(to: folder.id) else {
+                NSSound.beep()
+                return
+            }
+            let editorSnippet = EditorSnippet(snippet: snippet)
+            folder.snippets.append(editorSnippet)
+            outlineView.reloadData()
+            outlineView.expandItem(folder)
+            outlineView.selectRowIndexes(IndexSet(integer: outlineView.row(forItem: editorSnippet)), byExtendingSelection: false)
+            changeItemFocus()
+        } catch {
+            NSAlert(error: error).runModal()
         }
-        let editorSnippet = EditorSnippet(snippet: snippet)
-        folder.snippets.append(editorSnippet)
-        outlineView.reloadData()
-        outlineView.expandItem(folder)
-        outlineView.selectRowIndexes(IndexSet(integer: outlineView.row(forItem: editorSnippet)), byExtendingSelection: false)
-        changeItemFocus()
     }
 
     @IBAction private func addFolderButtonTapped(_ sender: AnyObject) {
@@ -113,8 +192,7 @@ extension CPYSnippetsEditorWindowController {
         alert.addButton(withTitle: String(localized: "Delete Item"))
         alert.addButton(withTitle: String(localized: "Cancel"))
         NSApp.activate(ignoringOtherApps: true)
-        let result = alert.runModal()
-        if result != NSApplication.ModalResponse.alertFirstButtonReturn { return }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
 
         if let folder = item as? EditorSnippetFolder {
             folders.removeAll(where: { $0.id == folder.id })
@@ -137,8 +215,8 @@ extension CPYSnippetsEditorWindowController {
             folder.isEnabled.toggle()
             snippetRepository.updateFolderIsEnabled(folder.id, isEnabled: folder.isEnabled)
         } else if let snippet = item as? EditorSnippet {
-            snippet.isEnabled.toggle()
-            snippetRepository.updateSnippetIsEnabled(snippet.id, isEnabled: snippet.isEnabled)
+            snippet.input.isEnabled.toggle()
+            snippetRepository.updateSnippetIsEnabled(snippet.id, isEnabled: snippet.input.isEnabled)
         }
         outlineView.reloadData()
         changeItemFocus()
@@ -148,75 +226,33 @@ extension CPYSnippetsEditorWindowController {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
         panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory())
-        panel.allowedFileTypes = [Constants.Xml.fileType]
-        let returnCode = panel.runModal()
-
-        if returnCode != NSApplication.ModalResponse.OK { return }
-
-        let fileURLs = panel.urls
-        guard let url = fileURLs.first else { return }
-        guard let data = try? Data(contentsOf: url) else { return }
+        panel.allowedContentTypes = [.xml]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
 
         do {
-            var options = AEXMLOptions()
-            options.parserSettings.shouldTrimWhitespace = false
-            let xmlDocument = try AEXMLDocument(xml: data, options: options)
-            let folders = xmlDocument[Constants.Xml.rootElement]
-                .children
-                .map { folderElement in
-                    let title = folderElement[Constants.Xml.titleElement].value ?? "untitled folder"
-                    let snippets = folderElement[Constants.Xml.snippetsElement][Constants.Xml.snippetElement]
-                        .all?
-                        .map { (title: $0[Constants.Xml.titleElement].value ?? "untitled favorite", content: $0[Constants.Xml.contentElement].value ?? "") } ?? []
-                    return (title: title, snippets: snippets)
-                }
-            guard let folderDetails = snippetRepository.insertFolders(folders) else {
-                NSSound.beep()
-                return
-            }
+            let folderDetails = try snippetRepository.importFavoritesXML(Data(contentsOf: url))
             self.folders.append(contentsOf: folderDetails.map(EditorSnippetFolder.init))
             outlineView.reloadData()
         } catch {
-            NSSound.beep()
+            NSAlert(error: error).runModal()
         }
     }
 
     @IBAction private func exportSnippetButtonTapped(_ sender: AnyObject) {
-        let xmlDocument = AEXMLDocument()
-        let rootElement = xmlDocument.addChild(name: Constants.Xml.rootElement)
-
-        folders.forEach { folder in
-            let folderElement = rootElement.addChild(name: Constants.Xml.folderElement)
-
-            folderElement.addChild(name: Constants.Xml.titleElement, value: folder.title)
-
-            let snippetsElement = folderElement.addChild(name: Constants.Xml.snippetsElement)
-            folder.snippets
-                .forEach { snippet in
-                    let snippetElement = snippetsElement.addChild(name: Constants.Xml.snippetElement)
-                    snippetElement.addChild(name: Constants.Xml.titleElement, value: snippet.title)
-                    snippetElement.addChild(name: Constants.Xml.contentElement, value: snippet.content)
-                }
-        }
-
+        guard window?.makeFirstResponder(nil) == true else { return }
         let panel = NSSavePanel()
         panel.accessoryView = nil
         panel.canSelectHiddenExtension = true
-        panel.allowedFileTypes = [Constants.Xml.fileType]
+        panel.allowedContentTypes = [.xml]
         panel.allowsOtherFileTypes = false
         panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory())
         panel.nameFieldStringValue = "favorites"
-        let returnCode = panel.runModal()
-
-        if returnCode != NSApplication.ModalResponse.OK { return }
-
-        guard let data = xmlDocument.xml.data(using: String.Encoding.utf8) else { return }
-        guard let url = panel.url else { return }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
 
         do {
-            try data.write(to: url, options: .atomic)
+            try snippetRepository.exportFavoritesXML().write(to: url, options: .atomic)
         } catch {
-            NSSound.beep()
+            NSAlert(error: error).runModal()
         }
     }
 }
@@ -226,6 +262,8 @@ private extension CPYSnippetsEditorWindowController {
     func changeItemFocus() {
         // Reset TextView Undo/Redo history
         textView.undoManager?.removeAllActions()
+        imagePreview.isHidden = true
+        imagePreview.image = nil
         guard let item = outlineView.item(atRow: outlineView.selectedRow) else {
             folderSettingView.isHidden = true
             textView.isHidden = true
@@ -240,11 +278,15 @@ private extension CPYSnippetsEditorWindowController {
             folderSettingView.isHidden = false
             textView.isHidden = true
         } else if let snippet = item as? EditorSnippet {
-            textView.string = snippet.content
+            textView.string = snippet.input.content
             folderTitleTextField.stringValue = ""
             folderShortcutRecordView.keyCombo = nil
             folderSettingView.isHidden = true
-            textView.isHidden = false
+            textView.isHidden = snippet.input.imageData != nil
+            if let data = snippet.input.imageData {
+                imagePreview.image = NSImage(data: data)
+                imagePreview.isHidden = false
+            }
         }
     }
 }
@@ -263,12 +305,8 @@ extension CPYSnippetsEditorWindowController: NSSplitViewDelegate {
 // MARK: - NSOutlineView DataSource
 extension CPYSnippetsEditorWindowController: NSOutlineViewDataSource {
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
-        if item == nil {
-            return folders.count
-        } else if let folder = item as? EditorSnippetFolder {
-            return folder.snippets.count
-        }
-        return 0
+        guard let item else { return folders.count }
+        return (item as? EditorSnippetFolder)?.snippets.count ?? 0
     }
 
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
@@ -280,31 +318,28 @@ extension CPYSnippetsEditorWindowController: NSOutlineViewDataSource {
     }
 
     func outlineView(_ outlineView: NSOutlineView, objectValueFor tableColumn: NSTableColumn?, byItem item: Any?) -> Any? {
-        (item as? EditorSnippetFolder).map { $0.title } ?? (item as? EditorSnippet).map { $0.title } ?? ""
+        (item as? EditorSnippetFolder).map { $0.title } ?? (item as? EditorSnippet).map { $0.input.title } ?? ""
     }
 
     // MARK: - Drag and Drop
     func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
-        let pasteboardItem = NSPasteboardItem()
+        let draggedData: DraggedData
         if let folder = item as? EditorSnippetFolder, let index = folders.firstIndex(where: { $0.id == folder.id }) {
-            let draggedData = DraggedData(type: .folder, folderID: folder.id, snippetID: nil, index: index)
-            guard let data = try? NSKeyedArchiver.archivedData(withRootObject: draggedData, requiringSecureCoding: true) else { return nil }
-            pasteboardItem.setData(data, forType: NSPasteboard.PasteboardType(rawValue: Constants.Common.draggedDataType))
+            draggedData = DraggedData(type: .folder, folderID: folder.id, snippetID: nil, index: index)
         } else if let snippet = item as? EditorSnippet, let folder = outlineView.parent(forItem: snippet) as? EditorSnippetFolder {
             guard let index = folder.snippets.firstIndex(where: { $0.id == snippet.id }) else { return nil }
-            let draggedData = DraggedData(type: .snippet, folderID: folder.id, snippetID: snippet.id, index: index)
-            guard let data = try? NSKeyedArchiver.archivedData(withRootObject: draggedData, requiringSecureCoding: true) else { return nil }
-            pasteboardItem.setData(data, forType: NSPasteboard.PasteboardType(rawValue: Constants.Common.draggedDataType))
+            draggedData = DraggedData(type: .snippet, folderID: folder.id, snippetID: snippet.id, index: index)
         } else {
             return nil
         }
+        guard let data = try? NSKeyedArchiver.archivedData(withRootObject: draggedData, requiringSecureCoding: true) else { return nil }
+        let pasteboardItem = NSPasteboardItem()
+        pasteboardItem.setData(data, forType: NSPasteboard.PasteboardType(rawValue: Constants.Common.draggedDataType))
         return pasteboardItem
     }
 
     func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
-        let pasteboard = info.draggingPasteboard
-        guard let data = pasteboard.data(forType: NSPasteboard.PasteboardType(rawValue: Constants.Common.draggedDataType)) else { return NSDragOperation() }
-        guard let draggedData = try? NSKeyedUnarchiver.unarchivedObject(ofClasses: [DraggedData.self, NSUUID.self], from: data) as? DraggedData else { return NSDragOperation() }
+        guard let draggedData = DraggedData.read(from: info.draggingPasteboard) else { return NSDragOperation() }
 
         switch draggedData.type {
         case .folder where item == nil:
@@ -317,9 +352,7 @@ extension CPYSnippetsEditorWindowController: NSOutlineViewDataSource {
     }
 
     func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
-        let pasteboard = info.draggingPasteboard
-        guard let data = pasteboard.data(forType: NSPasteboard.PasteboardType(rawValue: Constants.Common.draggedDataType)) else { return false }
-        guard let draggedData = try? NSKeyedUnarchiver.unarchivedObject(ofClasses: [DraggedData.self, NSUUID.self], from: data) as? DraggedData else { return false }
+        guard let draggedData = DraggedData.read(from: info.draggingPasteboard) else { return false }
 
         switch draggedData.type {
         case .folder where index != draggedData.index && index >= 0:
@@ -375,24 +408,34 @@ extension CPYSnippetsEditorWindowController: NSOutlineViewDelegate {
             cell.isItemEnabled = folder.isEnabled
         } else if let snippet = item as? EditorSnippet {
             cell.iconType = .none
-            cell.isItemEnabled = snippet.isEnabled
+            cell.isItemEnabled = snippet.input.isEnabled
         }
     }
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
+        guard !isSynchronizing else { return }
         changeItemFocus()
+    }
+
+    func controlTextDidEndEditing(_ notification: Notification) {
+        guard refreshAfterEditing else { return }
+        refreshAfterEditing = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.folderObservation != nil else { return }
+            self.synchronizeFolders()
+        }
     }
 
     func control(_ control: NSControl, textShouldEndEditing fieldEditor: NSText) -> Bool {
         let text = fieldEditor.string
-        guard !text.isEmpty else { return false }
+        guard !text.isEmpty, canSaveText(text) else { return false }
         guard let outlineView = control as? NSOutlineView else { return false }
-        guard let item = outlineView.item(atRow: outlineView.selectedRow) else { return false }
+        guard let item = outlineView.item(atRow: outlineView.editedRow) else { return false }
         if let folder = item as? EditorSnippetFolder {
             folder.title = text
             snippetRepository.updateFolderTitle(folder.id, title: text)
         } else if let snippet = item as? EditorSnippet {
-            snippet.title = text
+            snippet.input.title = text
             snippetRepository.updateSnippetTitle(snippet.id, title: text)
         }
         changeItemFocus()
@@ -402,12 +445,22 @@ extension CPYSnippetsEditorWindowController: NSOutlineViewDelegate {
 
 // MARK: - NSTextView Delegate
 extension CPYSnippetsEditorWindowController: NSTextViewDelegate {
+    private func canSaveText(_ text: String) -> Bool {
+        do {
+            try SnippetInput.validateText(text)
+            return true
+        } catch {
+            NSAlert(error: error).runModal()
+            return false
+        }
+    }
+
     func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
-        guard let replacementString = replacementString else { return false }
-        guard let snippet = outlineView.item(atRow: outlineView.selectedRow) as? EditorSnippet else { return false }
+        guard let replacementString, canSaveText(replacementString) else { return false }
+        guard let snippet = outlineView.item(atRow: outlineView.selectedRow) as? EditorSnippet, snippet.input.imageData == nil else { return false }
 
         let string = (textView.string as NSString).replacingCharacters(in: affectedCharRange, with: replacementString)
-        snippet.content = string
+        snippet.input.content = string
         snippetRepository.updateSnippetContent(snippet.id, content: string)
 
         return true
@@ -417,13 +470,14 @@ extension CPYSnippetsEditorWindowController: NSTextViewDelegate {
 // MARK: - RecordView Delegate
 extension CPYSnippetsEditorWindowController: RecordViewDelegate {
     func recordViewShouldBeginRecording(_ recordView: RecordView) -> Bool {
-        guard selectedFolder != nil else { return false }
-        return true
+        selectedFolder != nil
     }
 
     func recordView(_ recordView: RecordView, canRecordKeyCombo keyCombo: KeyCombo) -> Bool {
         guard selectedFolder != nil else { return false }
-        return true
+        let allowed = AppEnvironment.current.hotKeyService.canRecord(keyCombo, replacing: recordView.keyCombo)
+        if !allowed { NSSound.beep() }
+        return allowed
     }
 
     func recordView(_ recordView: RecordView, didChangeKeyCombo keyCombo: KeyCombo?) {
@@ -432,60 +486,12 @@ extension CPYSnippetsEditorWindowController: RecordViewDelegate {
             AppEnvironment.current.hotKeyService.unregisterSnippetHotKey(with: selectedFolder.id.uuidString)
             return
         }
-        AppEnvironment.current.hotKeyService.registerSnippetHotKey(with: selectedFolder.id.uuidString, keyCombo: keyCombo)
+        let service = AppEnvironment.current.hotKeyService
+        if !service.registerSnippetHotKey(with: selectedFolder.id.uuidString, keyCombo: keyCombo) {
+            recordView.keyCombo = service.snippetKeyCombo(forIdentifier: selectedFolder.id.uuidString)
+            NSSound.beep()
+        }
     }
 
     func recordViewDidEndRecording(_ recordView: RecordView) {}
-}
-
-// MARK: - Objects
-/// Snippet editor objects used only by the snippets editor outline view.
-///
-/// `NSOutlineView` infers visual state such as expansion and selection from item object
-/// identity, so using SQLiteData table values directly can cause visual updates to be
-/// treated as different items after reloads. Keep dedicated `NSObject` wrappers for this
-/// screen so the outline view can maintain its UI state while the database remains table-based.
-private final class EditorSnippetFolder: NSObject {
-    let id: SnippetFolder.ID
-    var title: String
-    var index: Int
-    var isEnabled: Bool
-    var snippets: [EditorSnippet]
-
-    init(folderDetail: SnippetFolderDetail) {
-        self.id = folderDetail.folder.id
-        self.title = folderDetail.folder.title
-        self.index = folderDetail.folder.index
-        self.isEnabled = folderDetail.folder.isEnabled
-        self.snippets = folderDetail.snippets.map(EditorSnippet.init)
-        super.init()
-    }
-
-    init(folder: SnippetFolder) {
-        self.id = folder.id
-        self.title = folder.title
-        self.index = folder.index
-        self.isEnabled = folder.isEnabled
-        self.snippets = []
-        super.init()
-    }
-}
-
-private final class EditorSnippet: NSObject {
-    let id: Snippet.ID
-    var folderID: SnippetFolder.ID
-    var title: String
-    var content: String
-    var index: Int
-    var isEnabled: Bool
-
-    init(snippet: Snippet) {
-        self.id = snippet.id
-        self.folderID = snippet.folderID
-        self.title = snippet.title
-        self.content = snippet.content
-        self.index = snippet.index
-        self.isEnabled = snippet.isEnabled
-        super.init()
-    }
 }

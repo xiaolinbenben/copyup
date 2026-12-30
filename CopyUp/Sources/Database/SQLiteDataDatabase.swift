@@ -13,7 +13,6 @@
 import Dependencies
 import Foundation
 import SQLiteData
-import SwiftData
 
 enum SQLiteDataDatabase {
     static func databaseURL() throws -> URL {
@@ -32,11 +31,6 @@ enum SQLiteDataDatabase {
             )
         }
         return applicationSupportDirectory.appendingPathComponent("sqlite.db")
-    }
-
-    @available(macOS 14, *)
-    static var isCloudKitEnabled: Bool {
-        ModelConfiguration(groupContainer: .automatic).cloudKitContainerIdentifier != nil
     }
 }
 
@@ -70,17 +64,15 @@ extension DependencyValues {
             break
         }
         #endif
+        #if !APP_STORE
+        let legacyImport = context == .live ? DatabaseMigration(realmConfiguration: realmConfiguration) : nil
+        try legacyImport?.prepareImport(in: database)
+        #endif
         try migrator.migrate(database)
+        #if !APP_STORE
+        try legacyImport?.importIfPending(in: database)
+        #endif
 
         defaultDatabase = database
-        if #available(macOS 14, *), SQLiteDataDatabase.isCloudKitEnabled {
-            defaultSyncEngine = try SyncEngine(
-                for: database,
-                tables: PasteboardHistory.self, PasteboardHistoryAsset.self, PasteboardHistoryThumbnailAsset.self, SnippetFolder.self, Snippet.self,
-                // Keep iCloud synchronization disabled for now. Setting this to true starts
-                // synchronization, and a future release will make this user-configurable.
-                startImmediately: false
-            )
-        }
     }
 }

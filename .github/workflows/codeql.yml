@@ -51,11 +51,15 @@ jobs:
       if: matrix.build-mode == 'manual'
       run: |
         /Applications/Xcode_26.5.app/Contents/Developer/usr/bin/xcodebuild \
-          CODE_SIGN_IDENTITY="" \
+          CODE_SIGN_IDENTITY=- \
           CODE_SIGNING_REQUIRED=NO \
           CODE_SIGNING_ALLOWED=NO \
-          -project Clipy.xcodeproj \
-          -scheme Clipy \
+          ARCHS=arm64 \
+          EXCLUDED_ARCHS=x86_64 \
+          ONLY_ACTIVE_ARCH=NO \
+          -scheme CopyUp \
+          -project CopyUp.xcodeproj \
+          -destination "platform=macOS,arch=arm64" \
           -clonedSourcePackagesDirPath "$GITHUB_WORKSPACE/.spm-cache/SourcePackages" \
           -packageCachePath "$GITHUB_WORKSPACE/.spm-cache/PackageCache" \
           -skipPackagePluginValidation \

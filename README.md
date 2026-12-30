@@ -24,23 +24,35 @@ permission again for every build.
 2. Select the `CopyUp` scheme.
 3. Build and run on `My Mac`.
 
-If you want to use Firebase features, place your own `GoogleService-Info.plist`
-in `CopyUp/GoogleService`. This file is not required for local builds without
-Firebase.
-
 ## Distribution
 
-- Bundle ID: `tech.beisi.copyup`
-- Debug Bundle ID: `tech.beisi.copyup.debug`
-- Update feed: `https://copyup.beisi.tech/appcast.xml`
+| Scheme | Release Bundle ID | Debug Bundle ID |
+| --- | --- | --- |
+| `CopyUp` (website) | `tech.beisi.copyup.free` | `tech.beisi.copyup.free.debug` |
+| `CopyUpStore` (Mac App Store and TestFlight) | `tech.beisi.copyup` | `tech.beisi.copyup.debug` |
+
+Website update feed: `https://copyup.beisi.tech/appcast.xml`
 
 For direct distribution outside the Mac App Store, use Developer ID signing and
 Apple notarization.
 
+From `web/`, `npm run deploy` publishes the website only. It leaves the current
+download, Sparkle feed, and previous releases in place. To replace the website
+download as well, explicitly select the notarized DMG.
+
+```bash
+npm run deploy -- --dmg /path/to/CopyUp.dmg
+```
+
+The script verifies the Developer ID team, notarization, Gatekeeper acceptance,
+app identity, arm64 architecture, and both version fields against the website
+edition before uploading. It then compares the download's SHA-256 digest with
+the verified file. Publish the Sparkle feed separately.
+
 ## Privacy
 
-Please see [PRIVACY.md](./PRIVACY.md) for information about local data storage,
-network communication, analytics, and crash reporting.
+Please see [PRIVACY.md](./PRIVACY.md) for information about local data storage
+and update checks.
 
 ## Attribution
 

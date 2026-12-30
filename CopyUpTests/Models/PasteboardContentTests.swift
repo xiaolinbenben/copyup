@@ -12,7 +12,11 @@
 
 import AppKit
 import Testing
+#if APP_STORE
+@testable import CopyUpStore
+#else
 @testable import CopyUp
+#endif
 
 @MainActor
 @Suite
@@ -32,6 +36,20 @@ struct PasteboardContentTests {
     }
 
     @Test
+    func favoriteUsesCopiedImageEvenIfFileIsUnavailable() throws {
+        let image = NSImage.create(with: .blue, size: NSSize(width: 4, height: 4))
+        let tiff = try #require(image.tiffRepresentation)
+        let bitmap = try #require(NSBitmapImageRep(data: tiff))
+        let jpeg = try #require(bitmap.representation(using: .jpeg, properties: [:]))
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).jpg")
+        let content = try #require(PasteboardContent(assets: [
+            .init(type: .fileURL, data: missing.dataRepresentation),
+            .init(type: .jpeg, data: jpeg)
+        ]))
+        #expect(SnippetInput(history: content)?.imageData == jpeg)
+    }
+
+    @Test
     func assetsInitializerFailsForEmptyAssets() {
         #expect(PasteboardContent(assets: []) == nil)
     }
@@ -43,7 +61,7 @@ struct PasteboardContentTests {
 
         let stringAsset = PasteboardContent.Asset(type: .string, data: Data("Hello".utf8))
         let firstPDFAsset = PasteboardContent.Asset(type: .pdf, data: Data("pdf1".utf8))
-        let secondPDFAsset = PasteboardContent.Asset(type: .pdf, data: Data("pdf2".utf8))
+        let secondPDFAsset = PasteboardContent.Asset(type: .pdf, data: Data("pdf2".utf8), itemIndex: 1)
         let copiedContent = try #require(
             PasteboardContent(
                 assets: [
@@ -53,7 +71,7 @@ struct PasteboardContentTests {
                 ]
             )
         )
-        copiedContent.writeObjects(to: pasteboard)
+        #expect(copiedContent.writeObjects(to: pasteboard))
 
         let content = try #require(PasteboardContent(pasteboard: pasteboard, types: [.pdf, .string]))
 
@@ -78,7 +96,7 @@ struct PasteboardContentTests {
                 ]
             )
         )
-        copiedContent.writeObjects(to: pasteboard)
+        #expect(copiedContent.writeObjects(to: pasteboard))
 
         let content = try #require(PasteboardContent(
             pasteboard: pasteboard,
@@ -98,8 +116,8 @@ struct PasteboardContentTests {
         let tiffData = try #require(NSImage.create(with: .blue, size: NSSize(width: 4, height: 4)).tiffRepresentation)
         let tiffAsset = PasteboardContent.Asset(type: .tiff, data: tiffData)
         let filenamesAsset = try deprecatedFilenamesAsset(["/tmp/first.txt", "/tmp/second.txt"])
-        let secondStringAsset = PasteboardContent.Asset(type: .string, data: Data("Second".utf8))
-        let secondPDFAsset = PasteboardContent.Asset(type: .pdf, data: Data("pdf2".utf8))
+        let secondStringAsset = PasteboardContent.Asset(type: .string, data: Data("Second".utf8), itemIndex: 1)
+        let secondPDFAsset = PasteboardContent.Asset(type: .pdf, data: Data("pdf2".utf8), itemIndex: 1)
         let content = try #require(
             PasteboardContent(
                 assets: [
@@ -117,7 +135,7 @@ struct PasteboardContentTests {
         #expect(items.count == 2)
         #expect(items[0].types == [.string, .pdf, .tiff])
         #expect(items[1].types == [.string, .pdf])
-        content.writeObjects(to: pasteboard)
+        #expect(content.writeObjects(to: pasteboard))
         #expect(pasteboard.data(forType: .deprecatedFilenames) != nil)
 
         let restoredContent = try #require(PasteboardContent(
@@ -152,7 +170,7 @@ struct PasteboardContentTests {
             )
         )
 
-        content.writeObjects(to: pasteboard)
+        #expect(content.writeObjects(to: pasteboard))
 
         #expect(pasteboard.types?.contains(.concealed) == true)
         let restoredContent = try #require(PasteboardContent(
@@ -228,29 +246,14 @@ struct PasteboardContentTests {
     }
 
     @Test
-    func thumbnailImageIsCreatedFromStoredTiffData() {
-        let defaults = UserDefaults.standard
-        let previousWidth = defaults.object(forKey: Constants.UserDefaults.thumbnailWidth)
-        let previousHeight = defaults.object(forKey: Constants.UserDefaults.thumbnailHeight)
-        defer {
-            if let previousWidth {
-                defaults.set(previousWidth, forKey: Constants.UserDefaults.thumbnailWidth)
-            } else {
-                defaults.removeObject(forKey: Constants.UserDefaults.thumbnailWidth)
-            }
-            if let previousHeight {
-                defaults.set(previousHeight, forKey: Constants.UserDefaults.thumbnailHeight)
-            } else {
-                defaults.removeObject(forKey: Constants.UserDefaults.thumbnailHeight)
-            }
-        }
-        defaults.set(8, forKey: Constants.UserDefaults.thumbnailWidth)
-        defaults.set(6, forKey: Constants.UserDefaults.thumbnailHeight)
-
-        let image = NSImage.create(with: .blue, size: NSSize(width: 20, height: 10))
-        let content = PasteboardContent(image: image)
-
-        #expect(content?.thumbnailImage?.size == NSSize(width: 8, height: 4))
+    func sameBytesInSeparateItemsHaveDifferentIdentityAndKeepTheirOrder() throws {
+        let text = PasteboardContent.Asset(type: .string, data: Data("Hello".utf8))
+        let pdf = Data("pdf".utf8)
+        let combined = try #require(PasteboardContent(assets: [.init(type: .pdf, data: pdf), text]))
+        let separate = try #require(PasteboardContent(assets: [.init(type: .pdf, data: pdf, itemIndex: 2), text]))
+        #expect(combined.hash != separate.hash)
+        #expect(combined.pasteboardItems.count == 1)
+        #expect(separate.pasteboardItems.map(\.types) == [[.string], [.pdf]])
     }
 
     @Test

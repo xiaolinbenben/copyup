@@ -10,7 +10,7 @@ CopyUp 是只在菜单栏运行的 macOS 应用，没有 Dock 图标。只支持
 4. 到屏幕顶部菜单栏找剪贴板图标。点开后，齿轮按钮是偏好设置。
 5. 默认快捷键是历史 `Control + V`，收藏 `Control + B`。
 
-Debug 的 Bundle ID 是 `tech.beisi.copyup.debug`。它和正式版不是同一个应用，辅助功能权限要单独允许。
+官网版 CopyUp 的 Debug 套装 ID 是 `tech.beisi.copyup.free.debug`，商店版 CopyUpStore 的 Debug 套装 ID 是 `tech.beisi.copyup.debug`。调试版和正式版的辅助功能权限要单独允许。
 
 ## 断点
 
@@ -60,8 +60,8 @@ lipo -info .build/DerivedData/Build/Products/Debug/CopyUp.app/Contents/MacOS/Cop
 
 ## 数据位置
 
-- Debug 数据库：`~/Library/Application Support/tech.beisi.copyup.debug/sqlite.db`
-- Release 数据库：`~/Library/Application Support/tech.beisi.copyup/sqlite.db`
+- 官网版 Debug 数据库：`~/Library/Application Support/tech.beisi.copyup.free.debug/sqlite.db`
+- 官网版 Release 数据库：`~/Library/Application Support/tech.beisi.copyup.free/sqlite.db`
 
 可以直接删掉对应目录，下次启动会重新创建。不要把剪贴板内容提交到仓库。
 

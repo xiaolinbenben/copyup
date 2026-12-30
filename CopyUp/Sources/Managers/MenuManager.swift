@@ -11,61 +11,47 @@
 //
 
 import Cocoa
-import Combine
 import Dependencies
-import RxCocoa
-import RxSwift
 
 final class MenuManager: NSObject {
 
     // MARK: - Properties
     // Menus
-    private var clipMenu: NSMenu?
-    private var historyMenu: NSMenu?
-    private var snippetMenu: NSMenu?
-    private weak var menuPanelView: CopyUpMenuPanelView?
-    // StatusMenu
-    private lazy var statusBarItem: NSStatusItem = {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.toolTip = "\(Constants.Application.name)\(Bundle.main.appVersion ?? "")"
-        item.menu = clipMenu
-        return item
+    private lazy var menuPanelView = CopyUpMenuPanelView(callbacks: menuCallbacks())
+    private(set) lazy var clipMenu: NSMenu = {
+        let menu = NSMenu(title: Constants.Application.name)
+        let item = NSMenuItem()
+        item.view = menuPanelView
+        menu.addItem(item)
+        menu.delegate = self
+        return menu
     }()
+    // StatusMenu
+    private(set) lazy var statusBarItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     // Icon Cache
-    private let folderIcon = NSImage(resource: .iconFolder)
     private let snippetIcon = NSImage(resource: .iconText)
     // Other
-    private let disposeBag = DisposeBag()
-    private let notificationCenter = NotificationCenter.default
-    private let kMaxKeyEquivalents = 10
     private let shortenSymbol = "..."
 
     @Dependency(\.pasteboardHistoryRepository)
     private var pasteboardHistoryRepository
     @Dependency(\.snippetRepository)
     private var snippetRepository
-    @Dependency(\.mainQueue)
-    private var mainQueue
-    private var cancellables: Set<AnyCancellable> = []
-    private var snippetFolderDetails = [SnippetFolderDetail]()
     private var selectedTab: CopyUpMenuTab = .history
-
-    // MARK: - Enum Values
-    enum StatusType: Int {
-        case none, black, white
-    }
 
     // MARK: - Initialize
     override init() {
         super.init()
-        folderIcon.isTemplate = true
-        folderIcon.size = NSSize(width: 15, height: 13)
         snippetIcon.isTemplate = true
         snippetIcon.size = NSSize(width: 12, height: 13)
     }
 
     func setup() {
-        bind()
+        let image = NSImage(resource: .statusbarMenuBlack)
+        image.isTemplate = true
+        statusBarItem.button?.image = image
+        statusBarItem.button?.toolTip = "\(Constants.Application.name) \(Bundle.main.appVersion ?? "")"
+        statusBarItem.menu = clipMenu
     }
 
 }
@@ -74,15 +60,12 @@ final class MenuManager: NSObject {
 extension MenuManager {
     func popUpMenu(_ type: MenuType) {
         switch type {
-        case .main:
-            selectedTab = .history
         case .history:
             selectedTab = .history
         case .snippet:
             selectedTab = .favorites
         }
-        let panelView = createCopyUpMenu()
-        clipMenu?.popUp(positioning: nil, at: popupLocation(for: panelView.frame.size), in: nil)
+        clipMenu.popUp(positioning: nil, at: popupLocation(for: CopyUpMenuPanelView.preferredSize), in: nil)
     }
 
     func popUpSnippetFolder(_ folderDetail: SnippetFolderDetail) {
@@ -104,111 +87,8 @@ extension MenuManager {
     }
 }
 
-// MARK: - Binding
-private extension MenuManager {
-    func bind() {
-        pasteboardHistoryRepository.observeHistories()
-            .receive(on: mainQueue)
-            .sink { [weak self] _ in self?.createCopyUpMenu() }
-            .store(in: &cancellables)
-        snippetRepository.observeFolderDetails()
-            .receive(on: mainQueue)
-            .sink { [weak self] _ in
-                guard let self else { return }
-                snippetFolderDetails = snippetRepository.fetchFolderDetails()
-                createCopyUpMenu()
-            }
-            .store(in: &cancellables)
-        // Menu icon
-        AppEnvironment.current.defaults.rx.observe(Int.self, Constants.UserDefaults.showStatusItem, retainSelf: false)
-            .compactMap { $0 }
-            .asDriver(onErrorDriveWith: .empty())
-            .drive(onNext: { [weak self] key in
-                self?.changeStatusItem(StatusType(rawValue: key) ?? .black)
-            })
-            .disposed(by: disposeBag)
-        // Sort clips
-        AppEnvironment.current.defaults.rx.observe(Bool.self, Constants.UserDefaults.reorderClipsAfterPasting, options: [.new], retainSelf: false)
-            .compactMap { $0 }
-            .asDriver(onErrorDriveWith: .empty())
-            .drive(onNext: { [weak self] _ in
-                guard let wSelf = self else { return }
-                wSelf.createCopyUpMenu()
-            })
-            .disposed(by: disposeBag)
-        // Edit snippets
-        notificationCenter.rx.notification(Notification.Name(rawValue: Constants.Notification.closeSnippetEditor))
-            .asDriver(onErrorDriveWith: .empty())
-            .drive(onNext: { [weak self] _ in
-                self?.createCopyUpMenu()
-            })
-            .disposed(by: disposeBag)
-        // Observe change preference settings
-        let defaults = AppEnvironment.current.defaults
-        var menuChangedObservables = [Observable<Void>]()
-        menuChangedObservables.append(defaults.rx.observe(Bool.self, Constants.UserDefaults.addClearHistoryMenuItem, options: [.new], retainSelf: false)
-                                        .compactMap { $0 }.distinctUntilChanged().map { _ in })
-        menuChangedObservables.append(defaults.rx.observe(Int.self, Constants.UserDefaults.maxHistorySize, options: [.new], retainSelf: false)
-                                        .compactMap { $0 }.distinctUntilChanged().map { _ in })
-        menuChangedObservables.append(defaults.rx.observe(Bool.self, Constants.UserDefaults.showIconInTheMenu, options: [.new], retainSelf: false)
-                                        .compactMap { $0 }.distinctUntilChanged().map { _ in })
-        menuChangedObservables.append(defaults.rx.observe(Int.self, Constants.UserDefaults.numberOfItemsPlaceInline, options: [.new], retainSelf: false)
-                                        .compactMap { $0 }.distinctUntilChanged().map { _ in })
-        menuChangedObservables.append(defaults.rx.observe(Int.self, Constants.UserDefaults.numberOfItemsPlaceInsideFolder, options: [.new], retainSelf: false)
-                                        .compactMap { $0 }.distinctUntilChanged().map { _ in })
-        menuChangedObservables.append(defaults.rx.observe(Int.self, Constants.UserDefaults.maxMenuItemTitleLength, options: [.new], retainSelf: false)
-                                        .compactMap { $0 }.distinctUntilChanged().map { _ in })
-        menuChangedObservables.append(defaults.rx.observe(Bool.self, Constants.UserDefaults.menuItemsTitleStartWithZero, options: [.new], retainSelf: false)
-                                        .compactMap { $0 }.distinctUntilChanged().map { _ in })
-        menuChangedObservables.append(defaults.rx.observe(Bool.self, Constants.UserDefaults.menuItemsAreMarkedWithNumbers, options: [.new], retainSelf: false)
-                                        .compactMap { $0 }.distinctUntilChanged().map { _ in })
-        menuChangedObservables.append(defaults.rx.observe(Bool.self, Constants.UserDefaults.showToolTipOnMenuItem, options: [.new], retainSelf: false)
-                                        .compactMap { $0 }.distinctUntilChanged().map { _ in })
-        menuChangedObservables.append(defaults.rx.observe(Bool.self, Constants.UserDefaults.showImageInTheMenu, options: [.new], retainSelf: false)
-                                        .compactMap { $0 }.distinctUntilChanged().map { _ in })
-        menuChangedObservables.append(defaults.rx.observe(Bool.self, Constants.UserDefaults.addNumericKeyEquivalents, options: [.new], retainSelf: false)
-                                        .compactMap { $0 }.distinctUntilChanged().map { _ in })
-        menuChangedObservables.append(defaults.rx.observe(Int.self, Constants.UserDefaults.maxLengthOfToolTip, options: [.new], retainSelf: false)
-                                        .compactMap { $0 }.distinctUntilChanged().map { _ in })
-        menuChangedObservables.append(defaults.rx.observe(Bool.self, Constants.UserDefaults.showColorPreviewInTheMenu, options: [.new], retainSelf: false)
-                                        .compactMap { $0 }.distinctUntilChanged().map { _ in })
-        Observable.merge(menuChangedObservables)
-            .throttle(.seconds(1), scheduler: MainScheduler.instance)
-            .asDriver(onErrorDriveWith: .empty())
-            .drive(onNext: { [weak self] in
-                self?.createCopyUpMenu()
-            })
-            .disposed(by: disposeBag)
-    }
-}
-
 // MARK: - Menus
 private extension MenuManager {
-    @discardableResult
-    func createCopyUpMenu() -> CopyUpMenuPanelView {
-        clipMenu = NSMenu(title: Constants.Application.name)
-        clipMenu?.delegate = self
-        historyMenu = clipMenu
-        snippetMenu = clipMenu
-
-        let panelView = CopyUpMenuPanelView(
-            tab: selectedTab,
-            historyEntries: historyEntries(),
-            favoriteEntries: favoriteEntries(),
-            showsClearHistoryButton: AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.addClearHistoryMenuItem),
-            usesNumericShortcuts: AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.addNumericKeyEquivalents),
-            numericShortcutsStartAtZero: AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.menuItemsTitleStartWithZero),
-            callbacks: menuCallbacks()
-        )
-        let menuItem = NSMenuItem()
-        menuItem.view = panelView
-        clipMenu?.addItem(menuItem)
-        menuPanelView = panelView
-
-        statusBarItem.menu = clipMenu
-        return panelView
-    }
-
     func popupLocation(for panelSize: NSSize) -> NSPoint {
         let mouseLocation = NSEvent.mouseLocation
         guard let visibleFrame = NSScreen.screens
@@ -231,11 +111,29 @@ private extension MenuManager {
     }
 
     func refreshMenuPanel() {
-        menuPanelView?.update(
-            tab: selectedTab,
-            historyEntries: historyEntries(),
-            favoriteEntries: favoriteEntries()
-        )
+        let list: CopyUpMenuList
+        switch selectedTab {
+        case .history:
+            let byLastUsed = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.reorderClipsAfterPasting)
+            let ids = pasteboardHistoryRepository.menuHistoryIDs(byLastUsed: byLastUsed)
+            list = CopyUpMenuList(
+                count: ids.count,
+                kind: { .history(ids[$0]) },
+                load: { [weak self] indices in
+                    self?.historyEntries(ids: ids, indices: indices) ?? [:]
+                }
+            )
+        case .favorites:
+            let ids = snippetRepository.menuFavoriteIDs()
+            list = CopyUpMenuList(
+                count: ids.count,
+                kind: { .favorite(ids[$0]) },
+                load: { [weak self] indices in
+                    self?.favoriteEntries(ids: ids, indices: indices) ?? [:]
+                }
+            )
+        }
+        menuPanelView.update(tab: selectedTab, list: list)
     }
 
     func menuCallbacks() -> CopyUpMenuCallbacks {
@@ -244,104 +142,114 @@ private extension MenuManager {
                 self?.selectedTab = tab
                 self?.refreshMenuPanel()
             },
-            selectEntry: { [weak self] kind in
-                self?.selectEntry(kind)
+            selectEntry: { [weak self] kind, modifiers in
+                self?.selectEntry(kind, modifiers: modifiers)
             },
             deleteEntry: { [weak self] kind in
                 self?.deleteEntry(kind)
             },
-            favoriteEntry: { [weak self] kind in
-                self?.favoriteEntry(kind) ?? false
+            favoriteEntry: { [weak self] input in
+                self?.favoriteEntry(input) ?? false
             },
             clearHistory: { [weak self] in
-                self?.clipMenu?.cancelTracking()
+                self?.clipMenu.cancelTracking()
                 (NSApp.delegate as? AppDelegate)?.clearAllHistory()
             },
             editFavorites: { [weak self] in
-                self?.clipMenu?.cancelTracking()
+                self?.clipMenu.cancelTracking()
                 (NSApp.delegate as? AppDelegate)?.showSnippetEditorWindow()
             },
             showPreferences: { [weak self] in
-                self?.clipMenu?.cancelTracking()
+                self?.clipMenu.cancelTracking()
                 (NSApp.delegate as? AppDelegate)?.showPreferenceWindow()
             },
             quit: { [weak self] in
-                self?.clipMenu?.cancelTracking()
+                self?.clipMenu.cancelTracking()
                 (NSApp.delegate as? AppDelegate)?.terminate()
             }
         )
     }
 
-    func historyEntries() -> [CopyUpMenuEntry] {
-        let maxHistory = AppEnvironment.current.defaults.integer(forKey: Constants.UserDefaults.maxHistorySize)
-        let ascending = !AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.reorderClipsAfterPasting)
+    func historyEntries(ids: [PasteboardHistory.ID], indices: [Int]) -> [Int: CopyUpMenuEntry] {
         let showsNumber = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.menuItemsAreMarkedWithNumbers)
+        let showsColorPreview = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.showColorPreviewInTheMenu)
         let firstIndex = firstIndexOfMenuItems()
-        let favoriteContents = Set(snippetFolderDetails.flatMap(\.snippets).map(\.content))
-
-        return pasteboardHistoryRepository.fetchHistoryDetails(
-            ascending: ascending,
-            includesThumbnailAsset: false,
-            limit: maxHistory
-        )
-        .enumerated()
-        .map { index, detail in
-            let content = pasteboardHistoryRepository.fetchContent(id: detail.history.id)
+        let histories = pasteboardHistoryRepository.menuHistories(ids: indices.map { ids[$0] })
+        var entries = [Int: CopyUpMenuEntry]()
+        var singles = [Int: SnippetInput]()
+        for index in indices {
+            let id = ids[index]
+            guard let history = histories[id] else { continue }
+            let content = PasteboardContent(assets: history.assets)
+            let images = content?.imageAssets ?? []
             let image: NSImage?
-            if let content {
-                image = self.image(from: content)
+            let favorite: MenuFavorite?
+            var isFavorited = false
+            if images.count > 1 {
+                image = content?.imageData.flatMap { NSImage(data: $0) }
+                favorite = .images(images)
+                isFavorited = images.allSatisfy { asset in
+                    guard let input = try? SnippetInput(imageAsset: asset) else { return false }
+                    return snippetRepository.favoriteMatches([0: input]).contains(0)
+                }
             } else {
-                image = nil
+                let input = content.flatMap(SnippetInput.init(history:))
+                image = input?.imageData.flatMap { NSImage(data: $0) }
+                singles[index] = input?.imageData == nil || image != nil ? input : nil
+                favorite = singles[index].map(MenuFavorite.single)
             }
-            let stringValue = content?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return CopyUpMenuEntry(
-                kind: .history(detail.history.id),
-                title: image == nil ? title(for: detail.history, content: content) : "",
+            entries[index] = CopyUpMenuEntry(
+                kind: .history(id),
+                title: image == nil ? title(for: history.title, content: content) : "",
                 image: image,
+                colorPreview: showsColorPreview && image == nil ? content?.colorCodeImage : nil,
                 listNumber: firstIndex + index,
                 showsNumber: showsNumber,
-                canFavorite: image == nil && !stringValue.isEmpty,
-                isFavorited: favoriteContents.contains(stringValue)
+                favorite: favorite,
+                isFavorited: isFavorited
             )
         }
+        for index in snippetRepository.favoriteMatches(singles) {
+            entries[index]?.isFavorited = true
+        }
+        return entries
     }
 
-    func favoriteEntries() -> [CopyUpMenuEntry] {
+    func favoriteEntries(ids: [Snippet.ID], indices: [Int]) -> [Int: CopyUpMenuEntry] {
         let showsNumber = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.menuItemsAreMarkedWithNumbers)
         let firstIndex = firstIndexOfMenuItems()
-        return snippetFolderDetails
-            .filter { $0.folder.isEnabled }
-            .flatMap { $0.snippets.filter(\.isEnabled) }
-            .enumerated()
-            .map { index, snippet in
-                CopyUpMenuEntry(
-                    kind: .favorite(snippet.id),
-                    title: trimTitle(snippet.title),
-                    image: nil,
-                    listNumber: firstIndex + index,
-                    showsNumber: showsNumber,
-                    canFavorite: false,
-                    isFavorited: true
-                )
-            }
+        let snippets = snippetRepository.menuFavorites(ids: indices.map { ids[$0] })
+        var entries = [Int: CopyUpMenuEntry]()
+        for index in indices {
+            guard let snippet = snippets[ids[index]] else { continue }
+            entries[index] = CopyUpMenuEntry(
+                kind: .favorite(snippet.id),
+                title: trimTitle(snippet.title),
+                image: snippet.imageData.flatMap { NSImage(data: $0) },
+                listNumber: firstIndex + index,
+                showsNumber: showsNumber,
+                favorite: nil,
+                isFavorited: true
+            )
+        }
+        return entries
     }
 
-    func selectEntry(_ kind: CopyUpMenuEntry.Kind) {
-        clipMenu?.cancelTracking()
+    func selectEntry(_ kind: CopyUpMenuEntry.Kind, modifiers: NSEvent.ModifierFlags) {
+        clipMenu.cancelTracking()
         switch kind {
         case .history(let id):
             guard let content = pasteboardHistoryRepository.fetchContent(id: id) else {
                 NSSound.beep()
                 return
             }
-            AppEnvironment.current.pasteService.paste(id: id, content: content)
+            AppEnvironment.current.pasteService.paste(id: id, content: content, modifiers: modifiers)
         case .favorite(let id):
             guard let snippet = snippetRepository.fetchSnippet(id: id) else {
                 NSSound.beep()
                 return
             }
-            AppEnvironment.current.pasteService.copyToPasteboard(with: snippet.content)
-            AppEnvironment.current.pasteService.paste()
+            AppEnvironment.current.pasteService.paste(snippet)
         }
     }
 
@@ -351,59 +259,26 @@ private extension MenuManager {
             pasteboardHistoryRepository.deleteHistory(id: id)
         case .favorite(let id):
             snippetRepository.deleteSnippet(id)
-            snippetFolderDetails = snippetRepository.fetchFolderDetails()
         }
         refreshMenuPanel()
     }
 
-    func favoriteEntry(_ kind: CopyUpMenuEntry.Kind) -> Bool {
-        guard case .history(let id) = kind,
-              let content = pasteboardHistoryRepository.fetchContent(id: id) else {
-            NSSound.beep()
+    func favoriteEntry(_ favorite: MenuFavorite) -> Bool {
+        do {
+            try favorite.save(to: snippetRepository)
+        } catch {
+            clipMenu.cancelTracking()
+            NSApp.activate(ignoringOtherApps: true)
+            NSAlert(error: error).runModal()
             return false
         }
-        let favoriteContent = content.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !favoriteContent.isEmpty, image(from: content) == nil else {
-            NSSound.beep()
-            return false
-        }
-        if snippetFolderDetails.flatMap(\.snippets).contains(where: { $0.content == favoriteContent }) {
-            return true
-        }
-        guard let folder = favoriteFolder(),
-              let snippet = snippetRepository.insertSnippet(to: folder.id) else {
-            NSSound.beep()
-            return false
-        }
-        snippetRepository.updateSnippetTitle(snippet.id, title: favoriteTitle(from: favoriteContent))
-        snippetRepository.updateSnippetContent(snippet.id, content: favoriteContent)
-        snippetFolderDetails = snippetRepository.fetchFolderDetails()
+        // A multi-image selection may overlap other visible history entries.
         refreshMenuPanel()
         return true
     }
 
-    func favoriteFolder() -> SnippetFolder? {
-        if let folder = snippetFolderDetails.first(where: { $0.folder.isEnabled })?.folder {
-            return folder
-        }
-        guard let folder = snippetRepository.insertFolder() else { return nil }
-        snippetRepository.updateFolderTitle(folder.id, title: String(localized: "Snippet"))
-        return folder
-    }
-
-    func favoriteTitle(from content: String) -> String {
-        let title = content
-            .split(whereSeparator: \.isNewline)
-            .first
-            .map(String.init)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !title.isEmpty else { return String(localized: "Snippet") }
-        if title.utf16.count <= 50 { return title }
-        return (title as NSString).substring(to: 47) + shortenSymbol
-    }
-
-    func title(for history: PasteboardHistory, content: PasteboardContent?) -> String {
-        let title = history.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    func title(for historyTitle: String, content: PasteboardContent?) -> String {
+        let title = historyTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if !title.isEmpty { return trimTitle(title) }
         if let content,
            let fileName = content.assets
@@ -415,43 +290,23 @@ private extension MenuManager {
         return "File"
     }
 
-    func image(from content: PasteboardContent) -> NSImage? {
-        let imageURL = content.assets
-            .filter { $0.type == .fileURL }
-            .compactMap { URL(dataRepresentation: $0.data, relativeTo: nil) }
-            .first(where: { ["jpg", "jpeg", "png", "bmp", "tiff"].contains($0.pathExtension.lowercased()) })
-        if let imageURL {
-            return NSImage(contentsOf: imageURL)
-        }
-        if let data = content.assets.first(where: { [.png, .tiff, .deprecatedTIFF].contains($0.type) })?.data {
-            return NSImage(data: data)
-        }
-        return nil
-    }
-
     func menuItemTitle(_ title: String, listNumber: NSInteger, isMarkWithNumber: Bool) -> String {
         return (isMarkWithNumber) ? "\(listNumber). \(title)" : title
     }
 
-    func makeSubmenuItem(_ count: Int, start: Int, end: Int, numberOfItems: Int) -> NSMenuItem {
-        var count = count
-        if start == 0 {
-            count -= 1
-        }
-        var lastNumber = count + numberOfItems
-        if end < lastNumber {
-            lastNumber = end
-        }
-        let menuItemTitle = "\(count + 1) - \(lastNumber)"
-        return makeSubmenuItem(menuItemTitle)
-    }
+    func makeSnippetMenuItem(_ snippet: Snippet, listNumber: Int) -> NSMenuItem {
+        let isMarkWithNumber = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.menuItemsAreMarkedWithNumbers)
+        let isShowIcon = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.showIconInTheMenu)
 
-    func makeSubmenuItem(_ title: String) -> NSMenuItem {
-        let subMenu = NSMenu(title: "")
-        let subMenuItem = NSMenuItem(title: title, action: nil)
-        subMenuItem.submenu = subMenu
-        subMenuItem.image = (AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.showIconInTheMenu)) ? folderIcon : nil
-        return subMenuItem
+        let title = trimTitle(snippet.title)
+        let titleWithMark = menuItemTitle(title, listNumber: listNumber, isMarkWithNumber: isMarkWithNumber)
+
+        let menuItem = NSMenuItem(title: titleWithMark, action: #selector(AppDelegate.selectSnippetMenuItem(_:)), keyEquivalent: "")
+        menuItem.representedObject = snippet.id
+        menuItem.toolTip = snippet.content
+        menuItem.image = (isShowIcon) ? snippetIcon : nil
+
+        return menuItem
     }
 
     func trimTitle(_ title: String?) -> String {
@@ -477,191 +332,6 @@ private extension MenuManager {
     }
 }
 
-// MARK: - Clips
-private extension MenuManager {
-    func addHistoryItems(_ menu: NSMenu) {
-        let placeInLine = AppEnvironment.current.defaults.integer(forKey: Constants.UserDefaults.numberOfItemsPlaceInline)
-        let placeInsideFolder = AppEnvironment.current.defaults.integer(forKey: Constants.UserDefaults.numberOfItemsPlaceInsideFolder)
-        let maxHistory = AppEnvironment.current.defaults.integer(forKey: Constants.UserDefaults.maxHistorySize)
-
-        // History title
-        let labelItem = NSMenuItem(title: String(localized: "History"), action: nil)
-        labelItem.isEnabled = false
-        menu.addItem(labelItem)
-
-        // History
-        let firstIndex = firstIndexOfMenuItems()
-        var listNumber = firstIndex
-        var subMenuCount = placeInLine
-        var subMenuIndex = 1 + placeInLine
-
-        let ascending = !AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.reorderClipsAfterPasting)
-        let isShowImage = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.showImageInTheMenu)
-        let isShowColorCode = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.showColorPreviewInTheMenu)
-        let historyDetails = pasteboardHistoryRepository.fetchHistoryDetails(
-            ascending: ascending,
-            includesThumbnailAsset: isShowImage || isShowColorCode,
-            limit: maxHistory
-        )
-        let currentSize = historyDetails.count
-        var i = 0
-        historyDetails.forEach { historyDetail in
-            if placeInLine < 1 || placeInLine - 1 < i {
-                // Folder
-                if i == subMenuCount {
-                    let subMenuItem = makeSubmenuItem(subMenuCount, start: firstIndex, end: currentSize, numberOfItems: placeInsideFolder)
-                    menu.addItem(subMenuItem)
-                    listNumber = firstIndex
-                }
-
-                // Clip
-                if let subMenu = menu.item(at: subMenuIndex)?.submenu {
-                    let menuItem = makeCopyUpMenuItem(historyDetail, index: i, listNumber: listNumber)
-                    subMenu.addItem(menuItem)
-                    listNumber += 1
-                }
-            } else {
-                // Clip
-                let menuItem = makeCopyUpMenuItem(historyDetail, index: i, listNumber: listNumber)
-                menu.addItem(menuItem)
-                listNumber += 1
-            }
-
-            i += 1
-            if i == subMenuCount + placeInsideFolder {
-                subMenuCount += placeInsideFolder
-                subMenuIndex += 1
-            }
-        }
-    }
-
-    func makeCopyUpMenuItem(_ historyDetail: PasteboardHistoryDetail, index: Int, listNumber: Int) -> NSMenuItem {
-        let history = historyDetail.history
-        let isMarkWithNumber = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.menuItemsAreMarkedWithNumbers)
-        let isShowToolTip = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.showToolTipOnMenuItem)
-        let isShowImage = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.showImageInTheMenu)
-        let isShowColorCode = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.showColorPreviewInTheMenu)
-        let addNumbericKeyEquivalents = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.addNumericKeyEquivalents)
-
-        var keyEquivalent = ""
-        if addNumbericKeyEquivalents && (index < kMaxKeyEquivalents) {
-            let isStartFromZero = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.menuItemsTitleStartWithZero)
-
-            var shortCutNumber = (isStartFromZero) ? index : index + 1
-            if shortCutNumber == kMaxKeyEquivalents {
-                shortCutNumber = 0
-            }
-            keyEquivalent = "\(shortCutNumber)"
-        }
-
-        let primaryPboardType = history.primaryType
-        let clipString = history.title
-        let title = trimTitle(clipString)
-        let titleWithMark = menuItemTitle(title, listNumber: listNumber, isMarkWithNumber: isMarkWithNumber)
-
-        let menuItem = NSMenuItem(title: titleWithMark, action: #selector(AppDelegate.selectCopyUpMenuItem(_:)), keyEquivalent: keyEquivalent)
-        menuItem.representedObject = history.id
-
-        if isShowToolTip {
-            let maxLengthOfToolTip = AppEnvironment.current.defaults.integer(forKey: Constants.UserDefaults.maxLengthOfToolTip)
-            let toIndex = (clipString.count < maxLengthOfToolTip) ? clipString.count : maxLengthOfToolTip
-            menuItem.toolTip = (clipString as NSString).substring(to: toIndex)
-        }
-
-        if primaryPboardType == .png || primaryPboardType == .tiff || primaryPboardType == .deprecatedTIFF {
-            menuItem.title = menuItemTitle("(Image)", listNumber: listNumber, isMarkWithNumber: isMarkWithNumber)
-        } else if primaryPboardType == .pdf || primaryPboardType == .deprecatedPDF {
-            menuItem.title = menuItemTitle("(PDF)", listNumber: listNumber, isMarkWithNumber: isMarkWithNumber)
-        } else if primaryPboardType == .fileURL || primaryPboardType == .deprecatedFilenames {
-            menuItem.title = menuItemTitle("(Files)", listNumber: listNumber, isMarkWithNumber: isMarkWithNumber)
-        }
-
-        if isShowImage || isShowColorCode,
-           let thumbnailAsset = historyDetail.thumbnailAsset,
-           let image = NSImage(data: thumbnailAsset.data),
-           (thumbnailAsset.kind == .image && isShowImage) || (thumbnailAsset.kind == .colorCode && isShowColorCode) {
-            let width = AppEnvironment.current.defaults.integer(forKey: Constants.UserDefaults.thumbnailWidth)
-            let height = AppEnvironment.current.defaults.integer(forKey: Constants.UserDefaults.thumbnailHeight)
-            menuItem.image = image.aspectFitImage(CGFloat(width), CGFloat(height))
-        }
-
-        return menuItem
-    }
-}
-
-// MARK: - Snippets
-private extension MenuManager {
-    func addSnippetItems(_ menu: NSMenu, separateMenu: Bool, details: [SnippetFolderDetail]) {
-        guard !details.isEmpty else { return }
-
-        if separateMenu {
-            menu.addItem(NSMenuItem.separator())
-        }
-
-        // Snippet title
-        let labelItem = NSMenuItem(title: String(localized: "Snippet"), action: nil)
-        labelItem.isEnabled = false
-        menu.addItem(labelItem)
-
-        var subMenuIndex = menu.numberOfItems - 1
-        let firstIndex = firstIndexOfMenuItems()
-        details
-            .filter { $0.folder.isEnabled }
-            .forEach { detail in
-                let folderTitle = detail.folder.title
-                let subMenuItem = makeSubmenuItem(folderTitle)
-                menu.addItem(subMenuItem)
-                subMenuIndex += 1
-
-                var i = firstIndex
-                detail.snippets
-                    .filter { $0.isEnabled }
-                    .forEach { snippet in
-                        let subMenuItem = makeSnippetMenuItem(snippet, listNumber: i)
-                        if let subMenu = menu.item(at: subMenuIndex)?.submenu {
-                            subMenu.addItem(subMenuItem)
-                            i += 1
-                        }
-                    }
-            }
-    }
-
-    func makeSnippetMenuItem(_ snippet: Snippet, listNumber: Int) -> NSMenuItem {
-        let isMarkWithNumber = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.menuItemsAreMarkedWithNumbers)
-        let isShowIcon = AppEnvironment.current.defaults.bool(forKey: Constants.UserDefaults.showIconInTheMenu)
-
-        let title = trimTitle(snippet.title)
-        let titleWithMark = menuItemTitle(title, listNumber: listNumber, isMarkWithNumber: isMarkWithNumber)
-
-        let menuItem = NSMenuItem(title: titleWithMark, action: #selector(AppDelegate.selectSnippetMenuItem(_:)), keyEquivalent: "")
-        menuItem.representedObject = snippet.id
-        menuItem.toolTip = snippet.content
-        menuItem.image = (isShowIcon) ? snippetIcon : nil
-
-        return menuItem
-    }
-}
-
-// MARK: - Status Item
-private extension MenuManager {
-    func changeStatusItem(_ type: StatusType) {
-        switch type {
-        case .black:
-            let image = NSImage(resource: .statusbarMenuBlack)
-            image.isTemplate = true
-            statusBarItem.button?.image = image
-            statusBarItem.isVisible = true
-        case .white:
-            let image = NSImage(resource: .statusbarMenuWhite)
-            image.isTemplate = true
-            statusBarItem.button?.image = image
-            statusBarItem.isVisible = true
-        case .none:
-            statusBarItem.isVisible = false
-        }
-    }
-}
-
 // MARK: - Settings
 private extension MenuManager {
     func firstIndexOfMenuItems() -> NSInteger {
@@ -670,9 +340,85 @@ private extension MenuManager {
 }
 
 extension MenuManager: NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menuPanelView.setFrameSize(CopyUpMenuPanelView.preferredSize)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        let defaults = AppEnvironment.current.defaults
+        menuPanelView.configure(
+            showsClearHistoryButton: defaults.bool(forKey: Constants.UserDefaults.addClearHistoryMenuItem),
+            usesNumericShortcuts: defaults.bool(forKey: Constants.UserDefaults.addNumericKeyEquivalents),
+            numericShortcutsStartAtZero: defaults.bool(forKey: Constants.UserDefaults.menuItemsTitleStartWithZero)
+        )
+        refreshMenuPanel()
+    }
+
     func menuDidClose(_ menu: NSMenu) {
-        if menu === clipMenu {
-            selectedTab = .history
+        menuPanelView.clear()
+        selectedTab = .history
+    }
+}
+
+enum MenuFavorite {
+    case single(SnippetInput)
+    case images([PasteboardContent.Asset])
+
+    func save(to repository: any SnippetRepositoryProtocol) throws {
+        var inputs = [SnippetInput]()
+        switch self {
+        case .single(let input):
+            inputs = [input]
+        case .images(let images):
+            var seen = Set<Data>()
+            for asset in images {
+                let input = try SnippetInput(imageAsset: asset)
+                guard let data = input.imageData, seen.insert(data).inserted else { continue }
+                if repository.favoriteMatches([0: input]).isEmpty { inputs.append(input) }
+            }
         }
+        guard !inputs.isEmpty else { return }
+        if let folderID = try repository.firstEnabledFolderID() {
+            _ = try repository.insertSnippets(to: folderID, inputs: inputs)
+        } else {
+            _ = try repository.insertFolders([.init(title: String(localized: "Snippet"), snippets: inputs)])
+        }
+    }
+}
+
+extension SnippetInput {
+    init(imageAsset asset: PasteboardContent.Asset) throws {
+        let url = asset.imageFileURL
+        let data = asset.isImageData ? asset.data : url.flatMap { try? Data(contentsOf: $0, options: .mappedIfSafe) }
+        guard let data, NSImage(data: data) != nil else {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [
+                NSLocalizedDescriptionKey: String(localized: "One or more images could not be read. No favorites were added.")
+            ])
+        }
+        self.init(title: url?.lastPathComponent ?? String(localized: "Image"), content: "", imageData: data)
+    }
+
+    init?(history: PasteboardContent) {
+        let images = history.imageAssets
+        guard images.count < 2 else { return nil }
+        if let data = history.imageData {
+            self.init(title: images.first?.imageFileURL?.lastPathComponent ?? String(localized: "Image"), content: "", imageData: data)
+        } else {
+            let text = history.stringValue
+            let titleSource = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !titleSource.isEmpty, images.isEmpty else { return nil }
+            self.init(title: Self.favoriteTitle(from: titleSource), content: text)
+        }
+    }
+
+    private static func favoriteTitle(from content: String) -> String {
+        let title = content
+            .split(whereSeparator: \.isNewline)
+            .first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !title.isEmpty else { return String(localized: "Snippet") }
+        if title.utf16.count <= 50 { return title }
+        return (title as NSString).substring(to: 47) + "..."
     }
 }

@@ -18,13 +18,15 @@ import RxCocoa
 final class ExcludeAppService {
 
     // MARK: - Properties
-    fileprivate(set) var applications = [CPYAppInfo]()
-    fileprivate var frontApplication = BehaviorRelay<NSRunningApplication?>(value: nil)
-    fileprivate var disposeBag = DisposeBag()
+    private let lock = NSLock()
+    private let excludedApplications: [CPYAppInfo]
+    private var frontApplicationIdentifier: String?
+    private var excludedChangeCount: Int?
+    private var disposeBag = DisposeBag()
 
     // MARK: - Initialize
     init(applications: [CPYAppInfo]) {
-        self.applications = applications
+        self.excludedApplications = applications
     }
 
 }
@@ -35,47 +37,37 @@ extension ExcludeAppService {
         disposeBag = DisposeBag()
         // Monitoring top active application
         NSWorkspace.shared.notificationCenter.rx.notification(NSWorkspace.didActivateApplicationNotification)
-            .map { $0.userInfo?["NSWorkspaceApplicationKey"] as? NSRunningApplication }
+            .map { $0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication }
             .startWith(NSWorkspace.shared.frontmostApplication)
-            .bind(to: frontApplication)
+            .subscribe(onNext: { [weak self] application in
+                self?.activateApplication(identifier: application?.bundleIdentifier)
+            })
             .disposed(by: disposeBag)
+    }
+
+    func activateApplication(identifier: String?, pasteboard: NSPasteboard = .general) {
+        lock.withLock {
+            // A copy from the previous app may still be waiting for the next poll.
+            if isFrontApplicationExcluded {
+                excludedChangeCount = pasteboard.changeCount
+            }
+            frontApplicationIdentifier = identifier
+        }
     }
 }
 
 // MARK: - Exclude
 extension ExcludeAppService {
+    private var isFrontApplicationExcluded: Bool {
+        excludedApplications.contains { $0.identifier == frontApplicationIdentifier }
+    }
+
     func frontProcessIsExcludedApplication() -> Bool {
-        if applications.isEmpty { return false }
-        guard let frontApplicationIdentifier = frontApplication.value?.bundleIdentifier else { return false }
-
-        for app in applications where app.identifier == frontApplicationIdentifier {
-            return true
-        }
-        return false
-    }
-}
-
-// MARK: - Add or Delete
-extension ExcludeAppService {
-    func add(with appInfo: CPYAppInfo) {
-        if applications.contains(appInfo) { return }
-        applications.append(appInfo)
-        save()
+        lock.withLock { isFrontApplicationExcluded }
     }
 
-    func delete(with appInfo: CPYAppInfo) {
-        applications = applications.filter { $0 != appInfo }
-        save()
-    }
-
-    func delete(with index: Int) {
-        delete(with: applications[index])
-    }
-
-    private func save() {
-        let data = applications.archive()
-        AppEnvironment.current.defaults.set(data, forKey: Constants.UserDefaults.excludeApplications)
-        AppEnvironment.current.defaults.synchronize()
+    func isExcluded(changeCount: Int) -> Bool {
+        lock.withLock { isFrontApplicationExcluded || excludedChangeCount == changeCount }
     }
 }
 
@@ -93,9 +85,8 @@ extension ExcludeAppService {
 
     }
 
-    func copiedProcessIsExcludedApplications(pasteboard: NSPasteboard) -> Bool {
-        guard let types = pasteboard.types else { return false }
+    func copiedProcessIsExcludedApplications(types: [NSPasteboard.PasteboardType]) -> Bool {
         guard let application = types.compactMap({ Application(rawValue: $0.rawValue) }).first else { return false }
-        return application.isExcluded(applications: applications)
+        return application.isExcluded(applications: excludedApplications)
     }
 }

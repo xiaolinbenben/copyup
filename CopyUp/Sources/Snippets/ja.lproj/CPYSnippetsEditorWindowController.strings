@@ -3,13 +3,13 @@
 "Ett-SG-3wO.title" = "インポート";
 
 /* Class = "NSTextFieldCell"; title = "Text"; ObjectID = "J4q-sY-gcS"; */
-"J4q-sY-gcS.title" = "";
+"J4q-sY-gcS.title" = "テキスト";
 
 /* Class = "NSTextFieldCell"; title = "Delete"; ObjectID = "Lxb-5c-zOc"; */
 "Lxb-5c-zOc.title" = "削除";
 
 /* Class = "NSWindow"; title = "CopyUp - Snippets Editor"; ObjectID = "QvC-M9-y7g"; */
-"QvC-M9-y7g.title" = "CopyUp - Favorites Editor";
+"QvC-M9-y7g.title" = "CopyUp - お気に入りの編集";
 
 /* Class = "NSTextFieldCell"; title = "Export"; ObjectID = "Uqj-Zh-vde"; */
 "Uqj-Zh-vde.title" = "エクスポート";
@@ -24,13 +24,13 @@
 "pfw-sA-4aA.title" = "ショートカット";
 
 /* Class = "NSTextFieldCell"; title = "folder title"; ObjectID = "rI9-rT-YTs"; */
-"rI9-rT-YTs.title" = "";
+"rI9-rT-YTs.title" = "フォルダ名";
 
 /* Class = "NSTextFieldCell"; title = "Share snippets"; ObjectID = "wwo-lh-lMK"; */
-"wwo-lh-lMK.title" = "Share favorites";
+"wwo-lh-lMK.title" = "お気に入りを共有";
 
 /* Class = "NSTextFieldCell"; title = "Add Snippet"; ObjectID = "xPC-Uv-z03"; */
-"xPC-Uv-z03.title" = "Add Favorite";
+"xPC-Uv-z03.title" = "お気に入りを追加";
 
 /* Class = "NSTextFieldCell"; title = "Coming Soon"; ObjectID = "yzF-k8-xUT"; */
-"yzF-k8-xUT.title" = "Coming Soon";
+"yzF-k8-xUT.title" = "近日公開";

@@ -12,7 +12,11 @@
 
 import AppKit
 import Testing
+#if APP_STORE
+@testable import CopyUpStore
+#else
 @testable import CopyUp
+#endif
 
 @MainActor
 @Suite
@@ -48,38 +52,34 @@ struct PasteboardAvailableTypeTests {
     }
 
     @Test
-    func availableTypesPrefersModernStringWhenBothStringTypesAreAvailable() {
-        let availableTypes = PasteboardAvailableType.availableTypes(
-            from: [.deprecatedString, .string],
-            storeAvailableTypes: [.string],
-            ignoresConcealedType: false
-        )
+    func prefersModernStringWithinOneItem() {
+        let availableTypes = PasteboardAvailableType.preferredTypes(from: [.deprecatedString, .string])
         #expect(availableTypes == [.string])
     }
 
     @Test
-    func availableTypesSkipsTIFFWhenPNGIsAvailable() {
-        let availableTypes = PasteboardAvailableType.availableTypes(
-            from: [.tiff, .deprecatedTIFF, .png],
-            storeAvailableTypes: [.tiff],
-            ignoresConcealedType: false
-        )
+    func skipsTIFFWhenPNGIsAvailableInSameItem() {
+        let availableTypes = PasteboardAvailableType.preferredTypes(from: [.tiff, .deprecatedTIFF, .png])
         #expect(availableTypes == [.png])
     }
 
     @Test
-    func availableTypesUsesTIFFWhenOnlyTIFFTypesAreAvailable() {
-        let availableTypes = PasteboardAvailableType.availableTypes(
-            from: [.tiff, .deprecatedTIFF],
-            storeAvailableTypes: [.tiff],
-            ignoresConcealedType: false
-        )
+    func allowsJPEGWhenNoLosslessRepresentationIsAvailable() {
+        for type in [NSPasteboard.PasteboardType.jpeg, .png, .tiff] {
+            let types = PasteboardAvailableType.preferredTypes(from: [.jpeg, type])
+            #expect(types == [type])
+        }
+    }
+
+    @Test
+    func prefersModernTIFFWithinOneItem() {
+        let availableTypes = PasteboardAvailableType.preferredTypes(from: [.tiff, .deprecatedTIFF])
         #expect(availableTypes == [.tiff])
     }
 
     @Test
-    func availableTypesSkipsDeprecatedTypesWhenModernTypesAreAvailable() {
-        let availableTypes = PasteboardAvailableType.availableTypes(
+    func skipsDeprecatedTypesWhenModernTypesAreAvailableInSameItem() {
+        let availableTypes = PasteboardAvailableType.preferredTypes(
             from: [
                 .deprecatedString,
                 .deprecatedFilenames,
@@ -87,9 +87,7 @@ struct PasteboardAvailableTypeTests {
                 .string,
                 .deprecatedPDF,
                 .pdf
-            ],
-            storeAvailableTypes: [.filenames, .string, .pdf],
-            ignoresConcealedType: false
+            ]
         )
         #expect(availableTypes == [.fileURL, .string, .pdf])
     }
@@ -155,7 +153,7 @@ struct PasteboardAvailableTypeTests {
     }
 
     @Test
-    func availableTypesKeepsConcealedPasteboardByDefault() {
+    func availableTypesKeepsConcealedPasteboardWhenFilteringIsDisabled() {
         let availableTypes = PasteboardAvailableType.availableTypes(
             from: [.string, .concealed],
             storeAvailableTypes: [.string],

@@ -18,6 +18,57 @@ extension DatabaseMigrator {
     mutating func registerMigration() {
         registerMigrationV1()
         registerMigrationV2()
+        registerMigration("Store favorite images") { database in
+            try #sql(
+                """
+                ALTER TABLE "snippets" ADD COLUMN "imageData" BLOB
+                """
+            )
+            .execute(database)
+        }
+        registerMigration("Store pasteboard item boundaries") { database in
+            try #sql(
+                """
+                ALTER TABLE "pasteboardHistoryAssets" ADD COLUMN "itemIndex" INTEGER NOT NULL DEFAULT 0
+                """
+            )
+            .execute(database)
+
+            // Older histories grouped each type by occurrence. Only rewrite rows beyond the first item.
+            try #sql(
+                """
+                WITH ranked AS (
+                  SELECT rowid AS assetRowID,
+                         ROW_NUMBER() OVER (
+                           PARTITION BY "pasteboardHistoryID", "pasteboardType"
+                           ORDER BY "index", rowid
+                         ) - 1 AS itemNumber
+                  FROM "pasteboardHistoryAssets"
+                )
+                UPDATE "pasteboardHistoryAssets"
+                SET "itemIndex" = ranked.itemNumber
+                FROM ranked
+                WHERE "pasteboardHistoryAssets".rowid = ranked.assetRowID AND ranked.itemNumber > 0
+                """
+            )
+            .execute(database)
+        }
+        registerMigration("Remove unused thumbnails and search indexes") { database in
+            try database.execute(sql: """
+                DROP TRIGGER insert_pasteboardHistories_into_pasteboardHistorySearches;
+                DROP TRIGGER update_pasteboardHistories_in_pasteboardHistorySearches;
+                DROP TRIGGER delete_pasteboardHistories_from_pasteboardHistorySearches;
+                DROP TRIGGER insert_snippets_into_snippetSearches;
+                DROP TRIGGER update_snippets_in_snippetSearches;
+                DROP TRIGGER delete_snippets_from_snippetSearches;
+                DROP TABLE pasteboardHistorySearches;
+                DROP TABLE snippetSearches;
+                DROP TABLE pasteboardHistoryThumbnailAssets;
+                """)
+        }
+        registerMigration("Remove history device identifiers") { database in
+            try database.execute(sql: "ALTER TABLE pasteboardHistories DROP COLUMN deviceID")
+        }
     }
 
     mutating func registerMigrationV1() {

@@ -11,79 +11,67 @@
 //
 
 import AppKit
-import Combine
 import Dependencies
 import SQLiteData
 
 protocol PasteboardHistoryRepositoryProtocol {
-    func observeHistories() -> AnyPublisher<[PasteboardHistory], Never>
-    func hasHistories() -> Bool
-    func fetchHistoryDetails(
-        ascending: Bool,
-        includesThumbnailAsset: Bool,
-        limit: Int,
-    ) -> [PasteboardHistoryDetail]
+    func menuHistoryIDs(byLastUsed: Bool) -> [PasteboardHistory.ID]
+    func menuHistories(ids: [PasteboardHistory.ID]) -> [PasteboardHistory.ID: (title: String, assets: [PasteboardContent.Asset])]
     func fetchHistory(id: PasteboardHistory.ID) -> PasteboardHistory?
     func fetchContent(id: PasteboardHistory.ID) -> PasteboardContent?
 
     func save(id: PasteboardHistory.ID, content: PasteboardContent, updateAt: Int)
+    func markUsed(id: PasteboardHistory.ID, at time: Int)
     func deleteHistory(id: PasteboardHistory.ID)
     func deleteAll()
-    func deleteOverflowingHistories(maxHistorySize: Int)
+    func enforceHistoryLimit()
 }
 
 final class PasteboardHistoryRepository: PasteboardHistoryRepositoryProtocol {
     @Dependency(\.defaultDatabase)
     private var database
 
-    @FetchAll(PasteboardHistory.all.order { $0.updateAt.desc() })
-    private var histories
-
-    func observeHistories() -> AnyPublisher<[PasteboardHistory], Never> {
-        _histories.publisher.eraseToAnyPublisher()
-    }
-
-    func hasHistories() -> Bool {
+    func menuHistoryIDs(byLastUsed: Bool) -> [PasteboardHistory.ID] {
         withErrorReporting {
             try database.read { database in
-                try PasteboardHistory
-                    .select { $0.id }
-                    .limit(1)
-                    .fetchOne(database) != nil
-            }
-        } ?? false
-    }
-
-    func fetchHistoryDetails(
-        ascending: Bool,
-        includesThumbnailAsset: Bool,
-        limit: Int
-    ) -> [PasteboardHistoryDetail] {
-        withErrorReporting {
-            try database.read { database in
-                let histories = PasteboardHistory
-                    .all
-                    .order { columns in
-                        if ascending {
-                            columns.updateAt
-                        } else {
-                            columns.updateAt.desc()
-                        }
-                    }
-                    .limit(limit)
-
-                guard includesThumbnailAsset else {
-                    return try histories
-                        .fetchAll(database)
-                        .map { PasteboardHistoryDetail(history: $0, thumbnailAsset: nil) }
+                let recent = PasteboardHistory.select { $0.id }
+                    .order { ($0.updateAt.desc(), $0.rowid.desc()) }
+                if byLastUsed {
+                    return try recent.limit(Edition.historyLimit ?? -1).fetchAll(database)
                 }
-
-                return try histories
-                    .leftJoin(PasteboardHistoryThumbnailAsset.all) { $0.id.eq($1.pasteboardHistoryID) }
-                    .select { PasteboardHistoryDetail.Columns(history: $0, thumbnailAsset: $1) }
-                    .fetchAll(database)
+                // Upserts preserve rowid. Reorder only the records retained by this edition.
+                let created = PasteboardHistory.select { $0.id }.order { $0.rowid.desc() }
+                if let limit = Edition.historyLimit {
+                    return try created.where { $0.id.in(recent.limit(limit)) }.fetchAll(database)
+                }
+                return try created.fetchAll(database)
             }
         } ?? []
+    }
+
+    func menuHistories(ids: [PasteboardHistory.ID]) -> [PasteboardHistory.ID: (title: String, assets: [PasteboardContent.Asset])] {
+        guard !ids.isEmpty else { return [:] }
+        return withErrorReporting {
+            try database.read { database in
+                let titles = try PasteboardHistory.find(ids)
+                    .select { MenuHistoryTitle.Columns(id: $0.id, title: $0.title) }
+                    .fetchAll(database)
+                var entries = Dictionary(uniqueKeysWithValues: titles.map {
+                    ($0.id, (title: $0.title, assets: [PasteboardContent.Asset]()))
+                })
+                let types: [NSPasteboard.PasteboardType] = [.string, .deprecatedString, .png, .tiff, .deprecatedTIFF, .jpeg, .fileURL]
+                let assets = try PasteboardHistoryAsset
+                    .where { $0.pasteboardHistoryID.in(ids) && $0.pasteboardType.in(types) }
+                    .order { ($0.pasteboardHistoryID, $0.index, $0.rowid) }
+                    .fetchCursor(database)
+                while let asset = try assets.next() {
+                    entries[asset.pasteboardHistoryID]?.assets.append(
+                        .init(type: asset.pasteboardType, data: asset.data, itemIndex: asset.itemIndex)
+                    )
+                }
+                return entries
+            }
+        } ?? [:]
     }
 
     func fetchHistory(id: PasteboardHistory.ID) -> PasteboardHistory? {
@@ -99,11 +87,11 @@ final class PasteboardHistoryRepository: PasteboardHistoryRepositoryProtocol {
             try database.read { database in
                 let assets = try PasteboardHistoryAsset
                     .where { $0.pasteboardHistoryID.eq(id) }
-                    .order(by: \.index)
+                    .order { ($0.index, $0.rowid) }
                     .fetchAll(database)
                 return PasteboardContent(
                     assets: assets.map {
-                        PasteboardContent.Asset(type: $0.pasteboardType, data: $0.data)
+                        PasteboardContent.Asset(type: $0.pasteboardType, data: $0.data, itemIndex: $0.itemIndex)
                     }
                 )
             }
@@ -111,15 +99,14 @@ final class PasteboardHistoryRepository: PasteboardHistoryRepositoryProtocol {
     }
 
     func save(id: PasteboardHistory.ID, content: PasteboardContent, updateAt: Int) {
-        let history = PasteboardHistory(
-            id: id,
-            title: content.stringValue[0...10000],
-            pasteboardTypes: content.types,
-            updateAt: updateAt,
-            deviceID: CPYUtilities.deviceID
-        )
         withErrorReporting {
             try database.write { database in
+                let history = PasteboardHistory(
+                    id: id,
+                    title: String(content.stringValue.prefix(10_000)),
+                    pasteboardTypes: content.types,
+                    updateAt: try Self.nextUseTime(updateAt, in: database)
+                )
                 let exists = try PasteboardHistory
                     .find(id)
                     .fetchOne(database) != nil
@@ -134,14 +121,26 @@ final class PasteboardHistoryRepository: PasteboardHistoryRepositoryProtocol {
                             pasteboardHistoryID: id,
                             index: index,
                             pasteboardType: asset.type,
-                            data: asset.data
+                            data: asset.data,
+                            itemIndex: asset.itemIndex
                         )
                     }
                     try PasteboardHistoryAsset.insert { assets }.execute(database)
-                    if let thumbnailAsset = thumbnailAsset(from: content, id: id) {
-                        try PasteboardHistoryThumbnailAsset.insert { thumbnailAsset }.execute(database)
-                    }
                 }
+                if let limit = Edition.historyLimit {
+                    try Self.pruneHistories(in: database, keeping: limit)
+                }
+            }
+        }
+    }
+
+    func markUsed(id: PasteboardHistory.ID, at time: Int) {
+        withErrorReporting {
+            try database.write { database in
+                let next = try Self.nextUseTime(time, in: database)
+                try PasteboardHistory.find(id)
+                    .update { $0.updateAt = next }
+                    .execute(database)
             }
         }
     }
@@ -165,46 +164,39 @@ final class PasteboardHistoryRepository: PasteboardHistoryRepositoryProtocol {
         }
     }
 
-    func deleteOverflowingHistories(maxHistorySize: Int) {
-        guard maxHistorySize > 0 else {
-            deleteAll()
-            return
-        }
+    func enforceHistoryLimit() {
+        guard let limit = Edition.historyLimit else { return }
         withErrorReporting {
             try database.write { database in
-                let deletingIDs = try PasteboardHistory
-                    .order { $0.updateAt.desc() }
-                    .limit(-1, offset: maxHistorySize)
-                    .select { $0.id }
-                    .fetchAll(database)
-                guard !deletingIDs.isEmpty else { return }
-                try PasteboardHistory
-                    .delete()
-                    .where { $0.id.in(deletingIDs) }
-                    .execute(database)
+                try Self.pruneHistories(in: database, keeping: limit)
             }
         }
     }
 }
 
+@Selection
+private struct MenuHistoryTitle {
+    let id: PasteboardHistory.ID
+    let title: String
+}
+
 private extension PasteboardHistoryRepository {
-    func thumbnailAsset(from content: PasteboardContent, id: PasteboardHistory.ID) -> PasteboardHistoryThumbnailAsset? {
-        var asset: PasteboardHistoryThumbnailAsset?
-        if let thumbnailImage = content.thumbnailImage, let thumbnailData = thumbnailImage.tiffRepresentation {
-            asset = PasteboardHistoryThumbnailAsset(
-                pasteboardHistoryID: id,
-                kind: .image,
-                data: thumbnailData
+    // updateAt is the history's ordering key. Multiple uses in a single second
+    // must sort in write order, including when the selected item has an older rowid.
+    static func nextUseTime(_ time: Int, in database: Database) throws -> Int {
+        let latest = try PasteboardHistory.select { $0.updateAt }.order { $0.updateAt.desc() }
+            .limit(1).fetchOne(database)
+        return latest.map { max(time, $0 + 1) } ?? time
+    }
+
+    static func pruneHistories(in database: Database, keeping limit: Int) throws {
+        // Copies can share a timestamp. Prefer the most recently inserted rows on ties.
+        try database.execute(sql: """
+            DELETE FROM pasteboardHistories WHERE rowid IN (
+                SELECT rowid FROM pasteboardHistories
+                ORDER BY updateAt DESC, rowid DESC LIMIT -1 OFFSET ?
             )
-        }
-        if let colorCodeImage = content.colorCodeImage, let colorCodeData = colorCodeImage.tiffRepresentation {
-            asset = PasteboardHistoryThumbnailAsset(
-                pasteboardHistoryID: id,
-                kind: .colorCode,
-                data: colorCodeData
-            )
-        }
-        return asset
+            """, arguments: [limit])
     }
 }
 

@@ -49,13 +49,6 @@ enum PasteboardAvailableType: String, Equatable, CaseIterable {
             }
             guard let availableType = pasteboardType.availableType,
                 storeAvailableTypes.contains(availableType) else { return nil }
-            if pasteboardType.isCovered(by: uniquePasteboardTypes) {
-                return nil
-            }
-            if let modernType = pasteboardType.modernType,
-               uniquePasteboardTypes.contains(modernType) {
-                return nil
-            }
             return pasteboardType
         }
         guard !availableTypes.isEmpty else { return [] }
@@ -63,6 +56,16 @@ enum PasteboardAvailableType: String, Equatable, CaseIterable {
             return availableTypes + [.concealed]
         }
         return availableTypes
+    }
+
+    // Only representations of the same item can replace one another.
+    static func preferredTypes(from itemTypes: [NSPasteboard.PasteboardType]) -> [NSPasteboard.PasteboardType] {
+        let types = OrderedSet(itemTypes)
+        return types.elements.filter { type in
+            if type.isCovered(by: types) { return false }
+            if let modernType = type.modernType, types.contains(modernType) { return false }
+            return true
+        }
     }
 }
 
@@ -81,7 +84,7 @@ private extension NSPasteboard.PasteboardType {
             return .filenames
         case .URL, .deprecatedURL:
             return .url
-        case .png, .tiff, .deprecatedTIFF:
+        case .png, .jpeg, .tiff, .deprecatedTIFF:
             return .tiff
         default:
             return nil
@@ -111,6 +114,8 @@ private extension NSPasteboard.PasteboardType {
 
     func isCovered(by pasteboardTypes: OrderedSet<NSPasteboard.PasteboardType>) -> Bool {
         switch self {
+        case .jpeg:
+            return !pasteboardTypes.isDisjoint(with: [.png, .tiff, .deprecatedTIFF])
         case .tiff, .deprecatedTIFF:
             // Prefer PNG when it is available. Undefined image types can still be
             // recovered as TIFF from the pasteboard root fallback.
@@ -126,6 +131,7 @@ private extension NSPasteboard.PasteboardType {
 }
 
 extension NSPasteboard.PasteboardType {
+    static let jpeg = NSPasteboard.PasteboardType(rawValue: "public.jpeg")
     static let universalClipboard = NSPasteboard.PasteboardType(rawValue: "com.apple.is-remote-clipboard")
 }
 

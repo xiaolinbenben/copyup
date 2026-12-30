@@ -6,4 +6,78 @@ body {
   font-family:
     "Outfit Variable", "Outfit", "PingFang SC", "Hiragino Sans GB",
     "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  background: white;
+}
+
+@theme {
+  --color-blueprint: #83aaff;
+}
+
+html {
+  scroll-padding-top: 5rem;
+}
+
+.wrap {
+  @apply mx-auto w-[88%] max-w-6xl;
+}
+
+.split {
+  @apply grid items-start gap-8 py-14 lg:grid-cols-[2fr_3fr] lg:py-20;
+}
+
+.split h2 {
+  @apply text-4xl font-black tracking-tight sm:text-5xl;
+}
+
+nav a:hover,
+footer a:hover {
+  @apply underline decoration-2 underline-offset-5;
+}
+
+.grid-paper {
+  background-color: #e6efff;
+  background-image:
+    linear-gradient(#5e79a41c 1px, transparent 1px),
+    linear-gradient(90deg, #5e79a41c 1px, transparent 1px);
+  background-size: 40px 40px;
+  background-position: center;
+}
+
+.highlight {
+  position: relative;
+  isolation: isolate;
+}
+
+.highlight::before {
+  content: "";
+  position: absolute;
+  inset: 15% -2% 0;
+  z-index: -1;
+  background: var(--color-accent);
+  transform: rotate(-2deg);
+}
+
+.preview button {
+  cursor: pointer;
+}
+
+.preview-tabs button {
+  @apply flex h-13 items-center justify-center gap-2 font-bold transition-colors hover:bg-blue-50 aria-pressed:bg-blueprint;
+}
+
+.preview-tabs button svg {
+  @apply size-5 stroke-[2.5];
+}
+
+#editions th,
+#editions td {
+  @apply border-r-2 px-1 py-4 last:border-0 sm:px-4;
+}
+
+#editions tr {
+  @apply border-b-2;
+}
+
+#editions tbody tr:last-child {
+  border: 0;
 }

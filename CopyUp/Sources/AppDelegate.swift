@@ -13,20 +13,20 @@
 import Cocoa
 import Dependencies
 import LoginServiceKit
-import Magnet
 import RxCocoa
 import RxSwift
 import Screeen
-import Sparkle
+#if !APP_STORE
+import PINCache
+#endif
 
 @NSApplicationMain
-class AppDelegate: NSObject, NSMenuItemValidation {
+class AppDelegate: NSObject {
 
     // MARK: - Properties
-    private(set) var updaterController: SPUStandardUpdaterController?
+    private var databaseError: Error?
     private let screenshotObserver = ScreenShotObserver()
     private let disposeBag = DisposeBag()
-    private let historyPruningScheduler = SerialDispatchQueueScheduler(qos: .utility)
 
     @Dependency(\.context)
     var context
@@ -34,27 +34,15 @@ class AppDelegate: NSObject, NSMenuItemValidation {
     private var pasteboardHistoryRepository
     @Dependency(\.snippetRepository)
     private var snippetRepository
-    private let migration = DatabaseMigration()
 
     // MARK: - Init
     override func awakeFromNib() {
         super.awakeFromNib()
-        // If the SQLite database file does not exist yet, start the database and then migrate Realm data to SQLiteData.
-        let sqliteDatabaseExists = (try? SQLiteDataDatabase.databaseURL().checkResourceIsReachable()) ?? false
-        prepareDependencies { values in
-            try! values.bootstrapDatabase()
-            if !sqliteDatabaseExists {
-                migration.migrateFromRealmToSQLiteData()
-            }
+        do {
+            try prepareDependencies { try $0.bootstrapDatabase() }
+        } catch {
+            databaseError = error
         }
-    }
-
-    // MARK: - NSMenuItem Validation
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(AppDelegate.clearAllHistory) {
-            return pasteboardHistoryRepository.hasHistories()
-        }
-        return true
     }
 
     // MARK: - Menu Actions
@@ -90,19 +78,34 @@ class AppDelegate: NSObject, NSMenuItemValidation {
             if alert.suppressionButton?.state == NSControl.StateValue.on {
                 AppEnvironment.current.defaults.set(false, forKey: Constants.UserDefaults.showAlertBeforeClearHistory)
             }
-            AppEnvironment.current.defaults.synchronize()
         }
 
         AppEnvironment.current.clipService.clearAll()
-    }
-
-    @objc func selectCopyUpMenuItem(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? PasteboardHistory.ID, let content = pasteboardHistoryRepository.fetchContent(id: id) else {
-            NSSound.beep()
-            return
+        #if !APP_STORE
+        @Dependency(\.realmConfiguration) var realmConfiguration
+        var cleanupError: Error?
+        do {
+            try DatabaseMigration(realmConfiguration: realmConfiguration).clearLegacyHistory()
+        } catch {
+            cleanupError = error
         }
-
-        AppEnvironment.current.pasteService.paste(id: id, content: content)
+        // Clear cached payloads even if the legacy Realm could not be opened.
+        PINCache.shared.removeAllObjects()
+        do {
+            try FileManager.default.removeItem(atPath: CPYUtilities.applicationSupportFolder())
+        } catch CocoaError.fileNoSuchFile {
+            // Fresh installs have no legacy cache.
+        } catch {
+            cleanupError = error
+        }
+        if let cleanupError {
+            let alert = NSAlert()
+            alert.messageText = String(localized: "CopyUp could not clear all legacy history.")
+            alert.informativeText = cleanupError.localizedDescription
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+        #endif
     }
 
     @objc func selectSnippetMenuItem(_ sender: AnyObject) {
@@ -110,8 +113,7 @@ class AppDelegate: NSObject, NSMenuItemValidation {
             NSSound.beep()
             return
         }
-        AppEnvironment.current.pasteService.copyToPasteboard(with: snippet.content)
-        AppEnvironment.current.pasteService.paste()
+        AppEnvironment.current.pasteService.paste(snippet)
     }
 
     func terminateApplication() {
@@ -131,13 +133,11 @@ class AppDelegate: NSObject, NSMenuItemValidation {
         //  Launch on system startup
         if alert.runModal() == NSApplication.ModalResponse.alertFirstButtonReturn {
             AppEnvironment.current.defaults.set(true, forKey: Constants.UserDefaults.loginItem)
-            AppEnvironment.current.defaults.synchronize()
             reflectLoginItemState()
         }
         // Do not show this message again
         if alert.suppressionButton?.state == NSControl.StateValue.on {
             AppEnvironment.current.defaults.set(true, forKey: Constants.UserDefaults.suppressAlertForLoginItem)
-            AppEnvironment.current.defaults.synchronize()
         }
     }
 
@@ -159,6 +159,17 @@ class AppDelegate: NSObject, NSMenuItemValidation {
 extension AppDelegate: NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ aNotification: Notification) {
+        if let databaseError {
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = String(localized: "CopyUp could not open your data.")
+            alert.informativeText = databaseError.localizedDescription + "\n\n" + String(localized: "CopyUp will try again the next time you open it.")
+            alert.addButton(withTitle: String(localized: "Quit CopyUp"))
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+            terminateApplication()
+            return
+        }
         // Environments
         AppEnvironment.replaceCurrent(environment: AppEnvironment.fromStorage())
         // UserDefaults
@@ -166,8 +177,9 @@ extension AppDelegate: NSApplicationDelegate {
 
         guard context != .test else { return }
 
-        // SDKs
-        CPYUtilities.initSDKs()
+        // Apply the edition's retention policy after any first-launch import.
+        pasteboardHistoryRepository.enforceHistoryLimit()
+
         // Check Accessibility Permission
         AppEnvironment.current.accessibilityService.isAccessibilityEnabled(isPrompt: true)
 
@@ -176,35 +188,18 @@ extension AppDelegate: NSApplicationDelegate {
             promptToAddLoginItems()
         }
 
-        // Sparkle
-        self.updaterController = SPUStandardUpdaterController(
-            startingUpdater: AppEnvironment.current.defaults.bool(forKey: Constants.Update.enableAutomaticCheck),
-            updaterDelegate: nil,
-            userDriverDelegate: nil
-        )
-        updaterController?.updater.updateCheckInterval = TimeInterval(AppEnvironment.current.defaults.integer(forKey: Constants.Update.checkInterval))
-        updaterController?.updater.clearFeedURLFromUserDefaults()
-
         // Binding Events
         bind()
 
         // Services
-        AppEnvironment.current.clipService.startMonitoring()
         AppEnvironment.current.excludeAppService.startMonitoring()
+        AppEnvironment.current.clipService.startMonitoring()
         AppEnvironment.current.hotKeyService.setupDefaultHotKeys()
 
         // Managers
         AppEnvironment.current.menuManager.setup()
         // Screenshot
         screenshotObserver.delegate = self
-
-        // Clean histories every 30 minutes
-        Observable<Int>.interval(.seconds(60 * 30), scheduler: historyPruningScheduler)
-            .subscribe(onNext: { [weak self] _ in
-                let maxHistorySize = AppEnvironment.current.defaults.integer(forKey: Constants.UserDefaults.maxHistorySize)
-                self?.pasteboardHistoryRepository.deleteOverflowingHistories(maxHistorySize: maxHistorySize)
-            })
-            .disposed(by: disposeBag)
     }
 
 }

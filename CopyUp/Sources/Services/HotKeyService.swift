@@ -13,6 +13,7 @@
 import Cocoa
 import Dependencies
 import Foundation
+import KeyHolder
 import Magnet
 
 final class HotKeyService: NSObject {
@@ -24,9 +25,24 @@ final class HotKeyService: NSObject {
                 Constants.Menu.snippet: ["keyCode": 11, "modifiers": 4096]]
     }()
 
-    fileprivate(set) var historyKeyCombo: KeyCombo?
-    fileprivate(set) var snippetKeyCombo: KeyCombo?
-    fileprivate(set) var clearHistoryKeyCombo: KeyCombo?
+    private let defaults: UserDefaults
+    private let register: (HotKey) -> Bool
+    private let unregister: (String) -> Void
+    private var active = [String: HotKey]()
+    private let clearIdentifier = "ClearHistory"
+
+    var historyKeyCombo: KeyCombo? { active[MenuType.history.rawValue]?.keyCombo }
+    var snippetKeyCombo: KeyCombo? { active[MenuType.snippet.rawValue]?.keyCombo }
+    var clearHistoryKeyCombo: KeyCombo? { active[clearIdentifier]?.keyCombo }
+
+    init(defaults: UserDefaults = .standard,
+         register: @escaping (HotKey) -> Bool = { $0.register() },
+         unregister: @escaping (String) -> Void = { HotKeyCenter.shared.unregisterHotKey(with: $0) }) {
+        self.defaults = defaults
+        self.register = register
+        self.unregister = unregister
+        super.init()
+    }
 
     @Dependency(\.snippetRepository)
     private var snippetRepository
@@ -34,10 +50,6 @@ final class HotKeyService: NSObject {
 
 // MARK: - Actions
 extension HotKeyService {
-    @objc func popupMainMenu() {
-        AppEnvironment.current.menuManager.popUpMenu(.main)
-    }
-
     @objc func popupHistoryMenu() {
         AppEnvironment.current.menuManager.popUpMenu(.history)
     }
@@ -56,76 +68,118 @@ extension HotKeyService {
 extension HotKeyService {
     func setupDefaultHotKeys() {
         // Migration new framework
-        if !AppEnvironment.current.defaults.bool(forKey: Constants.HotKey.migrateNewKeyCombo) {
+        if !defaults.bool(forKey: Constants.HotKey.migrateNewKeyCombo) {
             migrationKeyCombos()
-            AppEnvironment.current.defaults.set(true, forKey: Constants.HotKey.migrateNewKeyCombo)
-            AppEnvironment.current.defaults.synchronize()
+            defaults.set(true, forKey: Constants.HotKey.migrateNewKeyCombo)
         }
-        // Snippet hotkey
-        setupSnippetHotKeys()
+        unregister(Constants.Menu.clip)
+        defaults.removeObject(forKey: Constants.HotKey.mainKeyCombo)
+        let menus = savedMenuBindings
+        for menu in menus {
+            bind(menu.combo, to: menu.identifier, action: menu.action)
+        }
 
-        disableMainHotKey()
-        // History menu
-        change(with: .history, keyCombo: savedKeyCombo(forKey: Constants.HotKey.historyKeyCombo))
-        // Snippet menu
-        change(with: .snippet, keyCombo: savedKeyCombo(forKey: Constants.HotKey.snippetKeyCombo))
-        // Clear History
-        changeClearHistoryKeyCombo(savedKeyCombo(forKey: Constants.HotKey.clearHistoryKeyCombo))
+        // Check saved shortcuts even if registration failed. A conflicting clear must never reactivate on restart.
+        let clear = savedKeyCombo(forKey: Constants.HotKey.clearHistoryKeyCombo)
+        if let clear, menus.contains(where: { $0.combo == clear }) {
+            changeClearHistoryKeyCombo(nil)
+        } else {
+            bind(clear, to: clearIdentifier, action: #selector(popUpClearHistoryAlert))
+        }
     }
 
-    func change(with type: MenuType, keyCombo: KeyCombo?) {
-        switch type {
-        case .main:
-            disableMainHotKey()
-            return
-        case .history:
-            historyKeyCombo = keyCombo
-        case .snippet:
-            snippetKeyCombo = keyCombo
-        }
-        register(with: type, keyCombo: keyCombo)
+    @discardableResult
+    func change(with type: MenuType, keyCombo: KeyCombo?) -> Bool {
+        guard bind(keyCombo, to: type.rawValue, action: type.hotKeySelector) else { return false }
+        saveShortcut(keyCombo, forKey: type.userDefaultsKey)
+        removeInactiveClearShortcut(matching: keyCombo)
+        return true
     }
 
-    func changeClearHistoryKeyCombo(_ keyCombo: KeyCombo?) {
-        clearHistoryKeyCombo = keyCombo
-        AppEnvironment.current.defaults.set(keyCombo?.archive(), forKey: Constants.HotKey.clearHistoryKeyCombo)
-        AppEnvironment.current.defaults.synchronize()
-        // Reset hotkey
-        HotKeyCenter.shared.unregisterHotKey(with: "ClearHistory")
-        // Register new hotkey
-        guard let keyCombo = keyCombo else { return }
-        let hotkey = HotKey(identifier: "ClearHistory", keyCombo: keyCombo, target: self, action: #selector(HotKeyService.popUpClearHistoryAlert))
-        hotkey.register()
+    @discardableResult
+    func changeClearHistoryKeyCombo(_ keyCombo: KeyCombo?) -> Bool {
+        if let keyCombo, savedMenuBindings.contains(where: { $0.combo == keyCombo }) { return false }
+        guard bind(keyCombo, to: clearIdentifier, action: #selector(popUpClearHistoryAlert)) else { return false }
+        saveShortcut(keyCombo, forKey: Constants.HotKey.clearHistoryKeyCombo)
+        return true
+    }
+
+    func canRecord(_ keyCombo: KeyCombo, replacing current: KeyCombo?) -> Bool {
+        keyCombo == current || !active.values.contains { $0.keyCombo == keyCombo }
+    }
+
+    private struct MenuBinding {
+        let identifier: String
+        let combo: KeyCombo?
+        let action: Selector
+    }
+
+    private var savedMenuBindings: [MenuBinding] {
+        var bindings = [MenuType.history, .snippet].map {
+            MenuBinding(identifier: $0.rawValue, combo: savedKeyCombo(forKey: $0.userDefaultsKey), action: $0.hotKeySelector)
+        }
+        for (identifier, combo) in folderKeyCombos ?? [:] {
+            bindings.append(MenuBinding(identifier: identifier, combo: combo, action: #selector(popupSnippetFolder(_:))))
+        }
+        return bindings
+    }
+
+    private func removeInactiveClearShortcut(matching combo: KeyCombo?) {
+        guard let combo, clearHistoryKeyCombo == nil,
+              savedKeyCombo(forKey: Constants.HotKey.clearHistoryKeyCombo) == combo else { return }
+        defaults.removeObject(forKey: Constants.HotKey.clearHistoryKeyCombo)
     }
 
     private func savedKeyCombo(forKey key: String) -> KeyCombo? {
-        guard let data = AppEnvironment.current.defaults.object(forKey: key) as? Data else { return nil }
-        guard let keyCombo = NSKeyedUnarchiver.unarchiveObject(with: data) as? KeyCombo else { return nil }
-        return keyCombo
+        loadShortcut(forKey: key) as? KeyCombo
     }
 
-    private func disableMainHotKey() {
-        HotKeyCenter.shared.unregisterHotKey(with: MenuType.main.rawValue)
-        AppEnvironment.current.defaults.removeObject(forKey: Constants.HotKey.mainKeyCombo)
-        AppEnvironment.current.defaults.synchronize()
+    // Magnet's KeyCombo supports NSCoding but not NSSecureCoding.
+    private func loadShortcut(forKey key: String) -> Any? {
+        guard let data = defaults.data(forKey: key),
+              let decoder = try? NSKeyedUnarchiver(forReadingFrom: data) else { return nil }
+        decoder.requiresSecureCoding = false
+        defer { decoder.finishDecoding() }
+        return decoder.decodeObject(forKey: NSKeyedArchiveRootObjectKey)
+    }
+
+    private func saveShortcut(_ value: Any?, forKey key: String) {
+        guard let value else {
+            defaults.removeObject(forKey: key)
+            return
+        }
+        let encoder = NSKeyedArchiver(requiringSecureCoding: false)
+        encoder.encode(value, forKey: NSKeyedArchiveRootObjectKey)
+        encoder.finishEncoding()
+        defaults.set(encoder.encodedData, forKey: key)
     }
 }
 
 // MARK: - Register
 private extension HotKeyService {
-    func register(with type: MenuType, keyCombo: KeyCombo?) {
-        save(with: type, keyCombo: keyCombo)
-        // Reset hotkey
-        HotKeyCenter.shared.unregisterHotKey(with: type.rawValue)
-        // Register new hotkey
-        guard let keyCombo = keyCombo else { return }
-        let hotKey = HotKey(identifier: type.rawValue, keyCombo: keyCombo, target: self, action: type.hotKeySelector)
-        hotKey.register()
-    }
+    @discardableResult
+    func bind(_ keyCombo: KeyCombo?, to identifier: String, action: Selector) -> Bool {
+        let previous = active[identifier]
+        guard previous?.keyCombo != keyCombo else { return true }
 
-    func save(with type: MenuType, keyCombo: KeyCombo?) {
-        AppEnvironment.current.defaults.set(keyCombo?.archive(), forKey: type.userDefaultsKey)
-        AppEnvironment.current.defaults.synchronize()
+        var replacement: HotKey?
+        if let keyCombo {
+            guard canRecord(keyCombo, replacing: previous?.keyCombo) else { return false }
+            // A distinct Magnet ID lets us keep the previous shortcut until registration succeeds.
+            let hotKey = HotKey(identifier: UUID().uuidString, keyCombo: keyCombo, actionQueue: .session) { [weak self] key in
+                // Magnet also receives modifier taps while KeyHolder is recording them.
+                guard !(NSApp.keyWindow?.firstResponder is RecordView) else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.active[identifier] === key else { return }
+                    self.perform(action, with: identifier)
+                }
+            }
+            guard register(hotKey) else { return false }
+            replacement = hotKey
+        }
+        if let previous { unregister(previous.identifier) }
+        active[identifier] = replacement
+        return true
     }
 }
 
@@ -136,18 +190,18 @@ private extension HotKeyService {
      *  Changed framework, PTHotKey to Magnet
      */
     func migrationKeyCombos() {
-        guard let keyCombos = AppEnvironment.current.defaults.object(forKey: Constants.UserDefaults.hotKeys) as? [String: Any] else { return }
+        guard let keyCombos = defaults.object(forKey: Constants.UserDefaults.hotKeys) as? [String: Any] else { return }
 
         // History menu
         if let (keyCode, modifiers) = parse(with: keyCombos, forKey: Constants.Menu.history) {
             if let keyCombo = KeyCombo(QWERTYKeyCode: keyCode, carbonModifiers: modifiers) {
-                AppEnvironment.current.defaults.set(keyCombo.archive(), forKey: Constants.HotKey.historyKeyCombo)
+                saveShortcut(keyCombo, forKey: Constants.HotKey.historyKeyCombo)
             }
         }
         // Snippet menu
         if let (keyCode, modifiers) = parse(with: keyCombos, forKey: Constants.Menu.snippet) {
             if let keyCombo = KeyCombo(QWERTYKeyCode: keyCode, carbonModifiers: modifiers) {
-                AppEnvironment.current.defaults.set(keyCombo.archive(), forKey: Constants.HotKey.snippetKeyCombo)
+                saveShortcut(keyCombo, forKey: Constants.HotKey.snippetKeyCombo)
             }
         }
     }
@@ -162,61 +216,38 @@ private extension HotKeyService {
 // MARK: - Snippet HotKey
 extension HotKeyService {
     private var folderKeyCombos: [String: KeyCombo]? {
-        get {
-            guard let data = AppEnvironment.current.defaults.object(forKey: Constants.HotKey.folderKeyCombos) as? Data else { return nil }
-            return NSKeyedUnarchiver.unarchiveObject(with: data) as? [String: KeyCombo]
-        }
-        set {
-            if let value = newValue {
-                AppEnvironment.current.defaults.set(NSKeyedArchiver.archivedData(withRootObject: value), forKey: Constants.HotKey.folderKeyCombos)
-            } else {
-                AppEnvironment.current.defaults.removeObject(forKey: Constants.HotKey.folderKeyCombos)
-            }
-            AppEnvironment.current.defaults.synchronize()
-        }
+        get { loadShortcut(forKey: Constants.HotKey.folderKeyCombos) as? [String: KeyCombo] }
+        set { saveShortcut(newValue, forKey: Constants.HotKey.folderKeyCombos) }
     }
 
     func snippetKeyCombo(forIdentifier identifier: String) -> KeyCombo? {
-        return folderKeyCombos?[identifier]
+        active[identifier]?.keyCombo
     }
 
-    func registerSnippetHotKey(with identifier: String, keyCombo: KeyCombo) {
-        // Reset hotkey
-        unregisterSnippetHotKey(with: identifier)
-        // Register new hotkey
-        let hotKey = HotKey(identifier: identifier, keyCombo: keyCombo, target: self, action: #selector(HotKeyService.popupSnippetFolder(_:)))
-        hotKey.register()
-        // Save key combos
-        var keyCombos = folderKeyCombos ?? [String: KeyCombo]()
+    @discardableResult
+    func registerSnippetHotKey(with identifier: String, keyCombo: KeyCombo) -> Bool {
+        guard bind(keyCombo, to: identifier, action: #selector(popupSnippetFolder(_:))) else { return false }
+        var keyCombos = folderKeyCombos ?? [:]
         keyCombos[identifier] = keyCombo
         folderKeyCombos = keyCombos
+        removeInactiveClearShortcut(matching: keyCombo)
+        return true
     }
 
     func unregisterSnippetHotKey(with identifier: String) {
-        // Unregister
-        HotKeyCenter.shared.unregisterHotKey(with: identifier)
-        // Save key combos
-        var keyCombos = folderKeyCombos ?? [String: KeyCombo]()
+        bind(nil, to: identifier, action: #selector(popupSnippetFolder(_:)))
+        var keyCombos = folderKeyCombos ?? [:]
         keyCombos.removeValue(forKey: identifier)
         folderKeyCombos = keyCombos
     }
 
-    @objc func popupSnippetFolder(_ object: AnyObject) {
-        guard let hotKey = object as? HotKey, let folderID = UUID(uuidString: hotKey.identifier) else { return }
-
+    @objc func popupSnippetFolder(_ identifier: String) {
+        guard let folderID = UUID(uuidString: identifier) else { return }
         guard let folderDetail = snippetRepository.fetchFolderDetail(id: SnippetFolder.ID(rawValue: folderID)) else {
-            // When already deleted folder, remove keycombos
-            unregisterSnippetHotKey(with: hotKey.identifier)
+            unregisterSnippetHotKey(with: identifier)
             return
         }
         guard folderDetail.folder.isEnabled else { return }
         AppEnvironment.current.menuManager.popUpSnippetFolder(folderDetail)
-    }
-
-    fileprivate func setupSnippetHotKeys() {
-        folderKeyCombos?.forEach {
-            let hotKey = HotKey(identifier: $0, keyCombo: $1, target: self, action: #selector(HotKeyService.popupSnippetFolder(_:)))
-            hotKey.register()
-        }
     }
 }

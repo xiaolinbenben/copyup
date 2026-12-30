@@ -11,9 +11,9 @@
 //
 
 import Cocoa
-import SwiftHEXColors
 
-final class CPYClipData: NSObject {
+final class CPYClipData: NSObject, NSSecureCoding {
+    static let supportsSecureCoding = true
 
     // MARK: - Properties
     fileprivate let kTypesKey       = "types"
@@ -37,25 +37,26 @@ final class CPYClipData: NSObject {
         super.init()
     }
 
-    // MARK: - NSCoding
-    @objc func encodeWithCoder(_ aCoder: NSCoder) {
-       aCoder.encode(types.map { $0.rawValue }, forKey: kTypesKey)
-       aCoder.encode(stringValue, forKey: kStringValueKey)
-       aCoder.encode(RTFData, forKey: kRTFDataKey)
-       aCoder.encode(PDF, forKey: kPDFKey)
-       aCoder.encode(fileNames, forKey: kFileNamesKey)
-       aCoder.encode(URLs, forKey: kURLsKey)
-       aCoder.encode(image, forKey: kImageKey)
-   }
+    // MARK: - NSSecureCoding
+    func encode(with coder: NSCoder) {
+        coder.encode(types.map(\.rawValue), forKey: kTypesKey)
+        coder.encode(stringValue, forKey: kStringValueKey)
+        coder.encode(RTFData, forKey: kRTFDataKey)
+        coder.encode(PDF, forKey: kPDFKey)
+        coder.encode(fileNames, forKey: kFileNamesKey)
+        coder.encode(URLs, forKey: kURLsKey)
+        coder.encode(image, forKey: kImageKey)
+    }
 
-    @objc required init(coder aDecoder: NSCoder) {
-        types = (aDecoder.decodeObject(forKey: kTypesKey) as? [String])?.compactMap { NSPasteboard.PasteboardType(rawValue: $0) } ?? []
-        fileNames = aDecoder.decodeObject(forKey: kFileNamesKey) as? [String] ?? [String]()
-        URLs = aDecoder.decodeObject(forKey: kURLsKey) as? [String] ?? [String]()
-        stringValue = aDecoder.decodeObject(forKey: kStringValueKey) as? String ?? ""
-        RTFData = aDecoder.decodeObject(forKey: kRTFDataKey) as? Data
-        PDF = aDecoder.decodeObject(forKey: kPDFKey) as? Data
-        image = aDecoder.decodeObject(forKey: kImageKey) as? NSImage
+    required init(coder: NSCoder) {
+        let rawTypes = coder.decodeArrayOfObjects(ofClass: NSString.self, forKey: kTypesKey) as [String]? ?? []
+        types = rawTypes.map { NSPasteboard.PasteboardType(rawValue: $0) }
+        fileNames = coder.decodeArrayOfObjects(ofClass: NSString.self, forKey: kFileNamesKey) as [String]? ?? []
+        URLs = coder.decodeArrayOfObjects(ofClass: NSString.self, forKey: kURLsKey) as [String]? ?? []
+        stringValue = coder.decodeObject(of: NSString.self, forKey: kStringValueKey) as String? ?? ""
+        RTFData = coder.decodeObject(of: NSData.self, forKey: kRTFDataKey) as Data?
+        PDF = coder.decodeObject(of: NSData.self, forKey: kPDFKey) as Data?
+        image = coder.decodeObject(of: NSImage.self, forKey: kImageKey)
         super.init()
     }
 }
@@ -87,7 +88,8 @@ extension CPYClipData {
                 return URLs
                     .compactMap { URL(string: $0) }
                     .compactMap { $0.dataRepresentation }
-                    .map { .init(type: .URL, data: $0) }
+                    .enumerated()
+                    .map { index, data in .init(type: .URL, data: data, itemIndex: index) }
 
             case .deprecatedTIFF:
                 guard let data = image?.tiffRepresentation else { return nil }

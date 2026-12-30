@@ -24,11 +24,6 @@ struct PasteboardHistory: Identifiable, Equatable {
     @Column(as: [NSPasteboard.PasteboardType].JSONRepresentation.self)
     let pasteboardTypes: [NSPasteboard.PasteboardType]
     let updateAt: Int
-    let deviceID: String?
-
-    var primaryType: NSPasteboard.PasteboardType? {
-        pasteboardTypes.first
-    }
 }
 
 @Table
@@ -41,38 +36,7 @@ struct PasteboardHistoryAsset: Identifiable, Equatable {
     let index: Int
     let pasteboardType: NSPasteboard.PasteboardType
     let data: Data
-}
-
-@Table
-struct PasteboardHistoryThumbnailAsset: Identifiable, Equatable {
-    @Column(primaryKey: true)
-    let pasteboardHistoryID: PasteboardHistory.ID
-    let kind: Kind
-    let data: Data
-    var id: PasteboardHistory.ID { pasteboardHistoryID }
-
-    enum Kind: String, QueryBindable {
-        case image
-        case colorCode
-    }
-}
-
-@Selection
-struct PasteboardHistoryDetail: Equatable {
-    let history: PasteboardHistory
-    let thumbnailAsset: PasteboardHistoryThumbnailAsset?
-}
-
-@Table
-struct PasteboardHistorySearch: FTS5, Equatable {
-    let id: PasteboardHistory.ID
-    let title: String
-}
-
-@Selection
-struct PasteboardHistorySearchResult: Equatable {
-    let history: PasteboardHistory?
-    let thumbnailAsset: PasteboardHistoryThumbnailAsset?
+    let itemIndex: Int
 }
 
 @Table
@@ -97,18 +61,7 @@ struct Snippet: Identifiable, Equatable {
     let content: String
     let index: Int
     let isEnabled: Bool
-}
-
-@Table
-struct SnippetSearch: FTS5, Equatable {
-    let id: Snippet.ID
-    let title: String
-    let content: String
-}
-
-@Selection
-struct SnippetSearchResult: Equatable {
-    let snippet: Snippet?
+    var imageData: Data?
 }
 
 extension NSPasteboard.PasteboardType: @retroactive SQLiteType {}
