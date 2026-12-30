@@ -6,4 +6,4 @@ export const sourceLicenseUrl = "/license/"
 export const privacyPolicyUrl = "/privacy/"
 export const supportUrl = "/support/"
 
-export const downloadPath = "download/CopyUp.dmg"
+export const downloadPath = "releases/CopyUp-1.3.0-arm64.dmg"

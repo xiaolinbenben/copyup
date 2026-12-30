@@ -43,20 +43,6 @@ footer a:hover {
   background-position: center;
 }
 
-.highlight {
-  position: relative;
-  isolation: isolate;
-}
-
-.highlight::before {
-  content: "";
-  position: absolute;
-  inset: 15% -2% 0;
-  z-index: -1;
-  background: var(--color-accent);
-  transform: rotate(-2deg);
-}
-
 .preview button {
   cursor: pointer;
 }

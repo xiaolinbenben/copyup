@@ -59,7 +59,7 @@ const questions = [
     id: "mac",
     question: "哪些 Mac 能用？",
     answer:
-      "需要搭载 Apple Silicon 芯片的 Mac，系统为 macOS 13 Ventura 或更高版本。暂不支持 Intel 机型。",
+      "需要搭载 Apple Silicon 芯片的 Mac，系统为 macOS 14 Sonoma 或更高版本。暂不支持 Intel 机型。",
   },
   {
     id: "shortcut",
@@ -143,16 +143,27 @@ function App() {
             <div className="max-lg:text-center">
               <p className="inline-flex -rotate-2 items-center gap-2 rounded border-2 bg-white px-3 py-1.5 text-sm font-bold shadow-[3px_3px_0]">
                 <Monitor size={17} strokeWidth={2.5} aria-hidden />
-                Mac 菜单栏剪贴板
+                简单、优雅
               </p>
-              <h1 className="mt-6 text-[clamp(2.5rem,13vw,5rem)] leading-[1.18] font-black tracking-tight lg:text-[clamp(4rem,6.3vw,5rem)]">
-                复制过的，
-                <br />
-                随时<span className="highlight">贴回来</span>。
+              <h1 className="mt-6 text-[min(11vw,4.25rem)] leading-tight font-bold lg:text-[min(5.25vw,4.25rem)]">
+                <span className="text-[1.06em] tracking-tight">Mac</span>{" "}
+                <span className="relative isolate inline-block">
+                  剪切板
+                  <svg
+                    aria-hidden
+                    viewBox="0 0 200 18"
+                    className="absolute -bottom-[0.04em] left-0 -z-10 w-full fill-accent"
+                  >
+                    <path d="M2 11C49 1 137-3 196 5Q202 7 197 12C134 8 62 12 5 18Q-2 18 2 11Z" />
+                  </svg>
+                </span>
+                工具
               </h1>
-              <p className="mt-6 max-w-[24em] leading-relaxed font-medium text-balance max-lg:mx-auto sm:text-xl">
-                按下 <strong>Ctrl + V</strong>
-                ，找回复制过的文字、链接和图片。点亮星标，收藏常用内容。
+              <p className="mt-6 text-base leading-loose font-medium text-slate-700 sm:text-xl">
+                按下 <strong className="text-foreground">Ctrl + V</strong>
+                ，找回刚复制的内容。
+                <br />
+                点亮星标，收藏文字、链接和图片。
               </p>
               <div className="mt-8 flex flex-col gap-4 max-lg:justify-center max-sm:mx-auto max-sm:max-w-xs sm:flex-row sm:*:px-6">
                 <DownloadLink size="xl" />
@@ -168,7 +179,7 @@ function App() {
                 </Button>
               </div>
               <p className="mt-5 flex flex-wrap items-center gap-x-5 gap-y-3 text-sm font-medium text-neutral-700 max-lg:justify-center">
-                适用于 Apple Silicon · macOS 13 及以上
+                适用于 Apple Silicon · macOS 14 及以上
                 <a
                   className="inline-flex items-center gap-1.5 font-bold text-black underline decoration-2 underline-offset-5"
                   href="#use"
